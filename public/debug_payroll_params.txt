@@ -1,0 +1,175 @@
+Time: 2026-03-06 11:28:55
+Start Date Input: 2026-03-01
+End Date Input: 2026-03-06
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-13 00:36:04
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-13
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-15 21:08:46
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-15
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-15 21:08:57
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-15
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-15 21:09:00
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-15
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-15 23:21:41
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-15
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-15 23:22:21
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-15
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-16 00:18:10
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-16
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-16 00:18:12
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-16
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-16 01:37:45
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-16
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-16 01:38:02
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-16
+Warehouse ID: 0
+Employee ID: 4
+Time: 2026-04-29 21:39:31
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-29
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-29 21:40:07
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-29
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-29 21:42:08
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-29
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-29 21:42:13
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-29
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-30 01:10:21
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-30
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-30 01:11:46
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-30
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-30 01:12:01
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-30
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-30 01:12:28
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-30
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-30 01:13:03
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-30
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-30 01:33:04
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-30
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-30 01:33:12
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-30
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-30 01:33:14
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-30
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-30 01:33:43
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-30
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-04-30 01:33:55
+Start Date Input: 2026-04-01
+End Date Input: 2026-04-30
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-05-01 01:08:49
+Start Date Input: 2026-05-01
+End Date Input: 2026-05-01
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-05-01 01:08:59
+Start Date Input: 2026-05-01
+End Date Input: 2026-05-01
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-05-01 01:38:31
+Start Date Input: 2026-05-01
+End Date Input: 2026-05-01
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-05-01 01:38:35
+Start Date Input: 2026-05-01
+End Date Input: 2026-05-01
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-05-03 14:28:05
+Start Date Input: 2026-05-01
+End Date Input: 2026-05-03
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-05-20 09:39:09
+Start Date Input: 2026-05-01
+End Date Input: 2026-05-20
+Warehouse ID: 0
+Employee ID: 15
+Time: 2026-05-26 22:33:51
+Start Date Input: 2026-05-01
+End Date Input: 2026-05-26
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-05-26 23:11:49
+Start Date Input: 2026-05-01
+End Date Input: 2026-05-26
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-05-26 23:12:42
+Start Date Input: 2026-05-01
+End Date Input: 2026-05-26
+Warehouse ID: 0
+Employee ID: 0
+Time: 2026-05-26 23:12:47
+Start Date Input: 2026-05-01
+End Date Input: 2026-05-26
+Warehouse ID: 0
+Employee ID: 0
