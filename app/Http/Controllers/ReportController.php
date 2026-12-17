@@ -45,6 +45,7 @@ use PhpOffice\PhpSpreadsheet\Style\Alignment;
 use PhpOffice\PhpSpreadsheet\Worksheet\Worksheet;
 use PhpOffice\PhpSpreadsheet\Cell\DataType;
 use App\Models\Brand;
+use App\Services\OpenAI\StockForecastService;
 
 class ReportController extends Controller
 {
@@ -245,6 +246,43 @@ class ReportController extends Controller
     }
 
 
+    public function productOrderQuantityAiForecast(Request $request, StockForecastService $forecastService)
+    {
+        $role = Role::find(Auth::user()->role_id);
+        abort_unless($role && $role->hasPermissionTo('product-qty-alert'), 403);
+        $input = $request->validate([
+            'product_ids' => 'required|array|min:1|max:20',
+            'product_ids.*' => 'required|integer|min:1|distinct',
+            'supplier_id' => 'required|integer|min:1',
+            'start_date' => 'required|date_format:Y-m-d',
+            'end_date' => 'required|date_format:Y-m-d',
+            'refresh' => 'sometimes|boolean',
+        ]);
+        $start = Carbon::createFromFormat('Y-m-d', $input['start_date'])->startOfDay();
+        $end = Carbon::createFromFormat('Y-m-d', $input['end_date'])->startOfDay();
+        $end = $end->greaterThan(now()->startOfDay()) ? now()->startOfDay() : $end;
+        if ($start->greaterThan($end) || $start->diffInDays($end) > 365) {
+            return response()->json(['message' => 'Invalid report date range.'], 422);
+        }
+        $products = Product::leftJoin('categories', 'categories.id', '=', 'products.category_id')
+            ->select('products.id', 'products.code', 'products.name', 'products.qty', 'categories.name as category_name')
+            ->whereIn('products.id', $input['product_ids'])
+            ->where('products.brand_id', $input['supplier_id'])
+            ->whereColumn('products.alert_quantity', '>', 'products.qty')
+            ->whereNotNull('products.price')->where('products.price', '!=', 0)
+            ->where('products.is_active', true)
+            ->whereNotIn('products.id', DB::table('product_order_quantitys')
+                ->select('product_id')->whereBetween('date', [$start->toDateString(), $end->toDateString()])
+                ->where('supplier_id', $input['supplier_id']))
+            ->get();
+        try {
+            return response()->json(['forecasts' => $forecastService->forecasts($products, $start, $end, (bool) ($input['refresh'] ?? false))]);
+        } catch (\Throwable $e) {
+            Log::error('Stock forecast could not be prepared', ['exception' => $e->getMessage()]);
+            return response()->json(['message' => 'Forecast unavailable.'], 503);
+        }
+    }
+
     public function productOrderQuantityRepotData(Request $request){
         // dd($request->all());
         $columns = [
@@ -253,6 +291,7 @@ class ReportController extends Controller
             'category',
             'sold_qty',
             'in_stock',
+            null,
             'box_qty',
             'stripe_qty',
             'order_qty',
@@ -276,7 +315,17 @@ class ReportController extends Controller
                 ->get())->pluck('product_id');
 
         $lims_product_data = Product::leftjoin('categories','categories.id','products.category_id')
-                            ->select('products.name','products.id','code','categories.name as c_name','products.image', 'qty', 'alert_quantity')
+                            ->select(
+                                'products.name',
+                                'products.id',
+                                'code',
+                                'categories.name as c_name',
+                                'products.image',
+                                'qty',
+                                'alert_quantity',
+                                'products.stripe_qty as package_stripe_qty',
+                                'products.piece_qty as package_piece_qty'
+                            )
                             ->whereColumn('alert_quantity', '>', 'qty')
                             ->where('brand_id',$supplier_id)
                             ->whereNotIn('products.id',$driftList)
@@ -294,13 +343,17 @@ class ReportController extends Controller
        $start_date1 = $request->input('start_date') . " 00:00:00";
        $end_date1 = $request->input('end_date') . " 23:59:59";
         
-        $productSales = Product_Sale::select('sale_unit_id', 'product_id', 'qty', 'total')
+        $productSales = Product_Sale::select('sale_unit_id', 'product_id', DB::raw('SUM(qty) as qty'))
                         ->whereIn('product_id', $productIds)
                         ->when($start_date1 && $end_date1, function ($query) use ($start_date1, $end_date1) {
                             $query->whereBetween('created_at', [$start_date1, $end_date1]);
                         })
+                        ->groupBy('product_id', 'sale_unit_id')
                         ->get()
                         ->groupBy('product_id');
+        $saleUnits = DB::table('units')
+            ->whereIn('id', $productSales->flatten()->pluck('sale_unit_id')->filter()->unique())
+            ->get()->keyBy('id');
 
         //  if(!empty($productSales1)){
         //      $productSales = $productSales1;
@@ -333,14 +386,14 @@ class ReportController extends Controller
 
         
 
-        $data = $lims_product_data->map(function ($item) use ($productSales) {
+        $data = $lims_product_data->map(function ($item) use ($productSales, $saleUnits) {
                 $sold_qty = 0;
                 $saleData = $productSales[$item->id] ?? [];
                 if (!empty($saleData)) {
                     foreach ($saleData as $product_sale) {
                         if ($product_sale->sale_unit_id > 0) {
-                            $unit = DB::table('units')->find($product_sale->sale_unit_id);
-                            if ($unit) {
+                            $unit = $saleUnits->get($product_sale->sale_unit_id);
+                            if ($unit && (float) $unit->operation_value > 0) {
                                 $sold_qty += $unit->operator == '*'
                                     ? $product_sale->qty * $unit->operation_value
                                     : $product_sale->qty / $unit->operation_value;
@@ -360,6 +413,8 @@ class ReportController extends Controller
                 $nestedData['box_qty'] = 0;
                 $nestedData['stripe_qty'] = 0;
                 $nestedData['order_qty'] = 0;
+                $nestedData['package_stripe_qty'] = max(1, (float) ($item->package_stripe_qty ?: 1));
+                $nestedData['package_piece_qty'] = max(1, (float) ($item->package_piece_qty ?: 1));
                 return $nestedData;
         });
 
@@ -412,10 +467,22 @@ class ReportController extends Controller
                 DB::table('product_order_quantitys')->insert($data);
 
             DB::commit();
+            if ($request->wantsJson()) {
+                return response()->json([
+                    'message' => 'Draft order saved. The quantities are ready for review.',
+                    'draft_report_url' => route('report.OrderQtyLists'),
+                ]);
+            }
+
             return redirect()->route('report.OrderQtyLists')
                      ->with('success', 'Order saved successfully!');
-        } catch(Exception $e){
+        } catch (\Throwable $e) {
+            DB::rollBack();
             Log::error($e->getMessage());
+            if ($request->wantsJson()) {
+                return response()->json(['message' => 'The draft order could not be saved.'], 500);
+            }
+
             return redirect('purchases')->with('error', 'Purchase not updated successfully');
         }
         //     return response()->json(['message' => 'Orders inserted without model']);

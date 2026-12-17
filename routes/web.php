@@ -578,6 +578,7 @@ Route::group(['middleware' => ['common', 'auth', 'active']], function() {
             Route::post('adjustment-data', 'adjustmentReportData')->name('report.adjustmentData');
             Route::get('product_quantity_alert', 'productQuantityAlert')->name('report.qtyAlert');
             Route::get('product_order_quantity_alert', 'productOrderQuantityAlert')->name('report.OrderqtyAlert');
+            Route::post('product_order_quantity_alert/ai-forecast', 'productOrderQuantityAiForecast')->name('report.OrderqtyAiForecast');
             Route::get('product-order-report-data', 'productOrderQuantityRepotData')->name('report.OrderqtyRepotData');
             Route::get('get-product-conversion-data', 'getProductConversionData')->name('report.getProductConversionData');
 
