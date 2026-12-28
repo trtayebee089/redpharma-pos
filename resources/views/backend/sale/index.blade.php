@@ -64,7 +64,7 @@
 
                     <div class="col-md-2 mt-3">
                         <div class="form-group">
-                            <button data-href="{{url('sales/export-all')}}" id="btn-download-filter-data" class="btn btn-secondary w-100"><i class="dripicons-copy"></i> Download Excel</button>
+                            <button data-href="{{ route('sales.export') }}" id="btn-download-filter-data" class="btn btn-secondary w-100"><i class="dripicons-copy"></i> Download Excel</button>
                         </div>
                     </div>
 
@@ -1082,7 +1082,7 @@
                 ending_date: ending_date,
                 warehouse_id: warehouse_id,
                 sale_status: sale_status,
-                sale_type: (sale_type ? sale_type : 'pos'),
+                sale_type: sale_type,
                 payment_status: payment_status,
                 payment_method: payment_method,
             },

@@ -142,6 +142,14 @@ Route::group(['middleware' => 'auth'], function() {
 });
 
 Route::group(['middleware' => ['common', 'auth', 'active']], function() {
+    Route::get('sales/export-all', [SaleController::class, 'exportSalesExcel'])->name('sales.export');
+    Route::get('online-sales/export-all', [OnlineOrderController::class, 'exportSalesExcel'])->name('online-sales.export');
+    Route::prefix('report/online-orders')->name('report.online-orders.')->controller(\App\Http\Controllers\OnlineOrderReportController::class)->group(function () {
+        Route::get('/', 'index')->name('index');
+        Route::get('/export', 'export')->name('export');
+        Route::get('/payouts/export', 'exportPayouts')->name('export-payouts');
+        Route::post('/payouts', 'store')->name('payouts.store');
+    });
 
     // Languages Section
     // Route::prefix('languages')->group(function () {
@@ -365,7 +373,6 @@ Route::group(['middleware' => ['common', 'auth', 'active']], function() {
         Route::post('sales/sale-data', 'saleData');
         Route::post('sales/sendmail', 'sendMail')->name('sale.sendmail');
         Route::get('sales/sale_by_csv', 'saleByCsv');
-        Route::get('sales/export-all', 'exportSalesExcel');
         Route::get('sales/product_sale/{id}', 'productSaleData');
         Route::get('sales/get-sale/{id}', 'getSale');
         Route::post('importsale', 'importSale')->name('sale.import');
@@ -410,7 +417,6 @@ Route::group(['middleware' => ['common', 'auth', 'active']], function() {
          Route::post('online-sales/update-status', 'updateStatus')->name('admin.online-sale.update-status');
          Route::post('online-sales/sendmail', 'sendMail')->name('online-sale.sendmail');
          Route::get('online-sales/sale_by_csv', 'saleByCsv');
-         Route::get('online-sales/export-all', 'exportSalesExcel');
          Route::get('online-sales/product_sale/{id}', 'productSaleData');
          Route::get('online-sales/get-sale/{id}', 'getSale');
          Route::post('importsale', 'importSale')->name('online-sale.import');

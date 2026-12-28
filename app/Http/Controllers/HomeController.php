@@ -113,6 +113,7 @@ class HomeController extends Controller
 
         $start_date = date("Y").'-'.date("m").'-'.'01';
         $end_date = date("Y").'-'.date("m").'-'.date('t', mktime(0, 0, 0, date("m"), 1, date("Y")));
+        $onlineSales = $this->onlineSalesSummary($start_date . ' 00:00:00', $end_date . ' 23:59:59', 0);
         $yearly_sale_amount = [];
     
         if(Auth::user()->role_id > 2 && cache()->get('general_setting')->staff_access == 'own')
@@ -244,7 +245,7 @@ class HomeController extends Controller
             $autoUpdateData = $alertBugEnable = $alertVersionUpgradeEnable = '';
         }
         // $revenue = 0;
-        return view('backend.index', compact('revenue', 'purchase', 'expense', 'return', 'purchase_return', 'profit', 'payment_recieved', 'payment_sent', 'month', 'yearly_sale_amount', 'yearly_purchase_amount', 'alertBugEnable','alertVersionUpgradeEnable'));
+        return view('backend.index', compact('revenue', 'purchase', 'expense', 'return', 'purchase_return', 'profit', 'payment_recieved', 'payment_sent', 'month', 'yearly_sale_amount', 'yearly_purchase_amount', 'alertBugEnable','alertVersionUpgradeEnable', 'onlineSales'));
     }
 
     public function yearlyBestSellingPrice()
@@ -440,12 +441,25 @@ class HomeController extends Controller
             $revenue = $revenue - $return + $income;
             $profit = $revenue + $purchase_return - $product_cost - $expense;
 
-            $data[0] = $revenue;
-            $data[1] = $return;
-            $data[2] = $profit;
-            $data[3] = $purchase_return;
         }
-        return $data;
+
+        return [
+            $revenue, $return, $profit, $purchase_return,
+            $this->onlineSalesSummary($start_dt, $end_dt, $warehouse_id),
+        ];
+    }
+
+    private function onlineSalesSummary(string $from, string $to, $warehouseId): array
+    {
+        $totals = Sale::websiteOrders()->visibleToStaff(Auth::user())
+            ->when($warehouseId, fn ($query) => $query->where('sales.warehouse_id', $warehouseId))
+            ->whereHas('tracking', fn ($tracking) => $tracking->where('current_status', 'delivered')
+                ->whereHas('histories', fn ($events) => $events->where('status', 'delivered')
+                    ->whereBetween('created_at', [$from, $to])))
+            ->selectRaw('COUNT(*) AS order_count, COALESCE(SUM(sales.grand_total), 0) AS total')
+            ->first();
+
+        return ['count' => (int) $totals->order_count, 'total' => (float) $totals->total];
     }
 
     // public function calculateAverageCOGS($product_sale_data)

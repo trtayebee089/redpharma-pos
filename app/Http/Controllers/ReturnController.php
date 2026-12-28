@@ -293,10 +293,18 @@ class ReturnController extends Controller
     {
         $role = Role::find(Auth::user()->role_id);
         if($role->hasPermissionTo('returns-add')) {
-            $lims_sale_data = Sale::where([
-                ['reference_no', $request->input('reference_no')],
-                ['sale_status', 1]
-            ])->select('id', 'sale_status')->first();
+            $lims_sale_data = Sale::where('reference_no', $request->input('reference_no'))
+                ->where(function ($sales) {
+                    $sales->where('sale_status', 1)
+                        ->orWhere(function ($online) {
+                            $online->websiteOrders()->visibleToStaff(Auth::user())
+                                ->whereHas('tracking', fn ($tracking) => $tracking->where('current_status', 'returned'))
+                                ->where(function ($stock) {
+                                    $stock->whereNotNull('stock_deducted_at')
+                                        ->orWhereHas('tracking.histories', fn ($events) => $events->whereIn('status', ['in_transit', 'delivered']));
+                                });
+                        });
+                })->select('id', 'sale_status')->first();
             if(!$lims_sale_data)
                 return redirect()->back()->with('not_permitted', 'This reference either does not exist or status not completed!');
             $lims_product_sale_data = Product_Sale::where('sale_id', $lims_sale_data->id)->get();

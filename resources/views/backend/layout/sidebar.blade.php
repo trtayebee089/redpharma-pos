@@ -110,24 +110,15 @@
             <?php
                 $delivery_permission_active = false; //$role_has_permissions_list->where('name', 'delivery')->first();
             ?>
-            @if($sale_index_permission_active || $delivery_permission_active || $online_orders_permission_active)
-            <li>
-                <a href="#online_sale" aria-expanded="false" data-toggle="collapse">
-                    <i class="dripicons-cart"></i>
-                    <span>Online Orders</span>
-                    <span class="badge badge-success badge-pill ml-2 ripple-badge pulse-animation" id="new-orders-badge"
-                        style="font-size: 12px; position: relative; z-index: 1;">
-                        0
-                    </span>
-                </a>
-                <ul id="online_sale" class="collapse list-unstyled ">
-                    <li id="sale-list-menu">
-                        <a href="{{ route('online-sales.index') }}">
-                            Orders List
-                        </a>
-                    </li>
-                </ul>
-            </li>
+            @if($sale_index_permission_active || $online_orders_permission_active)
+                <li id="online-order-list-menu" class="{{ request()->routeIs('online-sales.*') ? 'active' : '' }}">
+                    <a href="{{ route('online-sales.index') }}"><i class="dripicons-cart"></i><span>Online Orders</span></a>
+                </li>
+            @endif
+            @if($delivery_permission_active)
+                <li id="delivery-list-menu" class="{{ request()->routeIs('delivery.*') ? 'active' : '' }}">
+                    <a href="{{ route('delivery.index') }}"><i class="dripicons-to-right"></i><span>{{ trans('file.Delivery List') }}</span></a>
+                </li>
             @endif
             @if (in_array('manufacturing',explode(',',$general_setting->modules)))
             <!--<li>-->
@@ -409,11 +400,17 @@
                 $due_report_active = $role_has_permissions_list->where('name', 'due-report')->first();
 
                 $supplier_due_report_active = $role_has_permissions_list->where('name', 'supplier-due-report')->first();
+                $online_order_report_active = $online_orders_permission_active || $sale_index_permission_active || $payment_report_active || Auth::user()->role_id <= 2;
 
             ?>
-            @if($profit_loss_active || $best_seller_active || $warehouse_report_active || $warehouse_stock_report_active || $product_report_active || $daily_sale_active || $monthly_sale_active || $daily_purchase_active || $monthly_purchase_active || $purchase_report_active || $sale_report_active || $sale_report_chart_active || $payment_report_active || $product_expiry_report_active || $product_qty_alert_active || $custom_product_report_active || $dso_report_active || $user_report_active || $biller_report_active || $customer_report_active || $supplier_report_active || $due_report_active || $supplier_due_report_active)
+            @if($profit_loss_active || $best_seller_active || $warehouse_report_active || $warehouse_stock_report_active || $product_report_active || $daily_sale_active || $monthly_sale_active || $daily_purchase_active || $monthly_purchase_active || $purchase_report_active || $sale_report_active || $sale_report_chart_active || $payment_report_active || $product_expiry_report_active || $product_qty_alert_active || $custom_product_report_active || $dso_report_active || $user_report_active || $biller_report_active || $customer_report_active || $supplier_report_active || $due_report_active || $supplier_due_report_active || $online_order_report_active)
             <li><a href="#report" aria-expanded="false" data-toggle="collapse"> <i class="dripicons-document-remove"></i><span>{{trans('file.Reports')}}</span></a>
-            <ul id="report" class="collapse list-unstyled ">
+            <ul id="report" class="collapse list-unstyled {{ request()->routeIs('report.online-orders.*') ? 'show' : '' }}">
+                @if($online_order_report_active)
+                    <li id="online-order-report-menu" class="{{ request()->routeIs('report.online-orders.*') ? 'active' : '' }}">
+                        <a href="{{ route('report.online-orders.index') }}">Online Orders &amp; Steadfast Payouts</a>
+                    </li>
+                @endif
                 @if($profit_loss_active)
                 <li id="profit-loss-report-menu">
                 {!! Form::open(['route' => 'report.profitLoss', 'method' => 'post', 'id' => 'profitLoss-report-form']) !!}

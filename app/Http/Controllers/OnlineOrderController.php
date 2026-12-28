@@ -179,7 +179,7 @@ class OnlineOrderController extends Controller
             2 => 'sales.reference_no',
             3 => 'riders.full_name',
             6 => 'sales.grand_total',
-            7 => 'sales.paid_amount',
+            7 => DB::raw(Sale::onlineCollectedSql()),
         ];
 
         $startDate = $request->input('starting_date');
@@ -188,16 +188,15 @@ class OnlineOrderController extends Controller
         $start = $request->input('start');
         $limit = $request->input('length') != -1 ? $request->input('length') : null;
         $order = $columns[$request->input('order.0.column')] ?? 'sales.created_at';
-        $dir = $request->input('order.0.dir');
+        $dir = $request->input('order.0.dir') === 'asc' ? 'asc' : 'desc';
 
         $customFields = CustomField::where([['belongs_to', 'sale'], ['is_table', true]])->pluck('name');
         $fieldNames = $customFields->map(fn($name) => str_replace(' ', '_', strtolower($name)))->toArray();
 
-        $baseQuery = Sale::leftJoin('order_trackings', 'sales.id', '=', 'order_trackings.sale_id')
+        $baseQuery = $this->visibleWebsiteOrders()->leftJoin('order_trackings', 'sales.id', '=', 'order_trackings.sale_id')
             ->leftJoin('riders', 'order_trackings.assigned_rider_id', '=', 'riders.id')
-            ->with(['biller', 'customer', 'warehouse', 'user', 'payments', 'productSales'])
+            ->with(['biller', 'customer', 'warehouse', 'user', 'productSales', 'payments', 'courierReceipt', 'tracking'])
             ->select('sales.*', 'riders.full_name as rider_name')
-            ->where('sales.sale_type', 'website')
             ->whereBetween('sales.created_at', [
                 $startDate . ' 00:00:00',
                 $endDate . ' 23:59:59'
@@ -211,13 +210,8 @@ class OnlineOrderController extends Controller
         if (empty($search)) {
             $q = clone $baseQuery;
         } else {
-            $q = Sale::join('customers', 'sales.customer_id', '=', 'customers.id')
-                ->join('billers', 'sales.biller_id', '=', 'billers.id')
-                ->join('product_sales', 'sales.id', '=', 'product_sales.sale_id')
-                ->leftJoin('order_trackings', 'sales.id', '=', 'order_trackings.sale_id')
-                ->leftJoin('riders', 'order_trackings.assigned_rider_id', '=', 'riders.id')
-                ->select('sales.*', 'riders.full_name as rider_name')
-                ->with(['biller', 'customer', 'warehouse', 'user', 'payments', 'productSales'])
+            $q = (clone $baseQuery)->leftJoin('customers', 'sales.customer_id', '=', 'customers.id')
+                ->leftJoin('billers', 'sales.biller_id', '=', 'billers.id')
                 ->where(function ($sub) use ($search, $fieldNames) {
                     $parsedDate = date('Y-m-d', strtotime(str_replace('/', '-', $search)));
                     $sub->whereDate('sales.created_at', $parsedDate)
@@ -226,24 +220,24 @@ class OnlineOrderController extends Controller
                         ->orWhere('customers.phone_number', 'LIKE', "%{$search}%")
                         ->orWhere('billers.name', 'LIKE', "%{$search}%")
                         ->orWhere('riders.full_name', 'LIKE', "%{$search}%")
-                        ->orWhere('product_sales.imei_number', 'LIKE', "%{$search}%");
+                        ->orWhereExists(function ($items) use ($search) {
+                            $items->selectRaw('1')->from('product_sales')->whereColumn('product_sales.sale_id', 'sales.id')
+                                ->where('product_sales.imei_number', 'LIKE', "%{$search}%");
+                        });
                     foreach ($fieldNames as $field) {
                         $sub->orWhere("sales.$field", 'LIKE', "%{$search}%");
                     }
                 });
 
-            $this->applySaleFilters($q, $request);
-
-            $q->groupBy('sales.id');
             $totalFiltered = $q->count();
         }
 
         $sales = $q->offset($start)->when($limit, fn($query) => $query->limit($limit))->orderBy($order, $dir)->get();
 
+        $permissions = Role::findOrFail(Auth::user()->role_id)->permissions->pluck('name')->all();
         $data = [];
-        foreach ($sales as $key => $sale) {
-            $nestedData = $this->formatSaleData($sale, $key, $fieldNames, $request);
-            $data[] = $nestedData;
+        foreach ($sales as $sale) {
+            $data[] = $this->formatSaleData($sale, $fieldNames, $permissions);
         }
 
         return response()->json([
@@ -256,219 +250,42 @@ class OnlineOrderController extends Controller
 
     public function assignRider(Request $request)
     {
-        try {
-            $validator = Validator::make($request->all(), [
-                'order_id' => 'required|exists:sales,id',
-                'rider_id' => 'required|exists:riders,id',
-            ]);
-
-            if ($validator->fails()) {
-                return redirect()->back()->with([
-                    'success' => false,
-                    'message' => 'Invalid input data. Rider not assigned.',
+        $data = $request->validate(['order_id' => 'required|integer', 'rider_id' => 'required|exists:riders,id']);
+        DB::transaction(function () use ($data) {
+            $sale = $this->visibleWebsiteOrders()->lockForUpdate()->findOrFail($data['order_id']);
+            $tracking = $sale->tracking()->lockForUpdate()->firstOrFail();
+            if (!in_array($tracking->current_status ?? 'pending', ['pending', 'assigned', 'processing'], true)) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'rider_id' => 'The rider cannot be changed after dispatch or return.',
                 ]);
             }
-
-            $order = Sale::find($request->order_id);
-            if (!$order) {
-                return redirect()->back()->with([
-                    'success' => false,
-                    'message' => 'Order not found.',
-                ]);
-            }
-
-            $tracking = OrderTracking::where('sale_id', $order->id)->first();
-            if (!$tracking) {
-                return redirect()->back()->with([
-                    'success' => false,
-                    'message' => 'Tracking record not found.',
-                ]);
-            }
-
-            $rider = Rider::find($request->rider_id);
-            if (!$rider) {
-                return redirect()->back()->with([
-                    'success' => false,
-                    'message' => 'Rider not found.',
-                ]);
-            }
-
-            DB::beginTransaction();
-
-            // Assign the rider
-            $tracking->update([
-                'assigned_rider_id' => $rider->id,
-                'current_status' => 'assigned',
-            ]);
-
-            // Add tracking history
+            $status = $tracking->current_status === 'processing' ? 'processing' : 'assigned';
+            $tracking->update(['assigned_rider_id' => $data['rider_id'], 'current_status' => $status]);
             $tracking->histories()->create([
-                'tracking_id' => $tracking->id,
-                'status' => 'assigned',
-                'note' => 'Rider has been assigned',
-                'created_at' => now(),
+                'status' => $status, 'note' => 'Rider assigned', 'created_at' => now(),
             ]);
+            Rider::findOrFail($data['rider_id'])->update(['status' => 'assigned']);
+        }, 3);
 
-            // Update rider status
-            $rider->update(['status' => 'assigned']);
-
-            DB::commit();
-
-            return redirect()->back()->with([
-                'success' => true,
-                'message' => 'Rider assigned successfully.',
-            ]);
-        } catch (\Exception $e) {
-            DB::rollBack();
-            Log::error('Rider assignment failed: ' . $e->getMessage());
-
-            return redirect()->back()->with([
-                'success' => false,
-                'message' => 'An error occurred while assigning the rider.',
-            ]);
-        }
+        return back()->with(['success' => true, 'message' => 'Rider assigned successfully.']);
     }
 
-    public function updateStatus(Request $request)
+    public function updateStatus(Request $request, \App\Services\OnlineOrderFlow $flow)
     {
-        try {
-            $request->validate([
-                'order_id' => 'required|exists:sales,id',
-                'status'   => 'required|string|in:pending,processing,assigned,in_transit,delivered,returned',
-            ]);
+        $data = $request->validate([
+            'order_id' => 'required|integer',
+            'status' => 'required|in:pending,assigned,processing,in_transit,delivered,returned',
+            'stock_handling' => 'nullable|in:deduct,already_deducted',
+            'cod_amount' => ['nullable', 'numeric', 'min:0.01', 'max:9999999999.99', 'regex:/^\d+(\.\d{1,2})?$/'],
+        ]);
 
-            DB::beginTransaction();
+        $sale = $this->visibleWebsiteOrders()->findOrFail($data['order_id']);
+        $flow->transition(
+            $sale->id, $data['status'], isset($data['cod_amount']) ? (float) $data['cod_amount'] : null,
+            Auth::id(), $data['stock_handling'] ?? null
+        );
 
-            $tracking = OrderTracking::where('sale_id', $request->order_id)->lockForUpdate()->first();
-
-            if (!$tracking) {
-                DB::rollBack();
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Tracking record not found.',
-                ]);
-            }
-
-            $sale = Sale::whereKey($request->order_id)->lockForUpdate()->first();
-            if (!$sale) {
-                DB::rollBack();
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Order not found.',
-                ]);
-            }
-
-            $oldStatus = $tracking->current_status;
-            $targetStatus = $request->status;
-            $shouldDeductStock = $targetStatus === 'in_transit'
-                && $oldStatus !== 'in_transit'
-                && empty($sale->stock_deducted_at);
-            $shouldReleaseReservation = $targetStatus === 'returned'
-                && !empty($sale->stock_reserved_at)
-                && empty($sale->stock_deducted_at)
-                && empty($sale->stock_released_at);
-
-            if ($sale) {
-                if ($shouldDeductStock) {
-                    Log::info('Online order stock deduction started for in_transit status.', [
-                        'sale_id' => $sale->id,
-                        'old_status' => $oldStatus,
-                        'target_status' => $targetStatus,
-                        'stock_reserved_at' => $sale->stock_reserved_at,
-                    ]);
-
-                    if (empty($sale->stock_reserved_at)) {
-                        Log::warning('Online order moved to in_transit without reservation marker; treating as legacy order.', [
-                            'sale_id' => $sale->id,
-                        ]);
-                    }
-
-                    $stockError = $this->validateOnlineOrderStock($sale);
-                    if ($stockError) {
-                        DB::rollBack();
-                        return response()->json([
-                            'success' => false,
-                            'message' => $stockError,
-                        ]);
-                    }
-
-                    // Online order inventory is committed only when admin sends it in transit.
-                    $this->deductOnlineOrderStock($sale);
-                    $sale->stock_deducted_at = now();
-                    $sale->stock_deducted_by = Auth::id();
-                    if (!empty($sale->stock_reserved_at) && empty($sale->stock_released_at)) {
-                        $sale->stock_released_at = now();
-                        $sale->stock_released_by = Auth::id();
-                    }
-                    $sale->save();
-
-                    Log::info('Online order stock deduction completed for in_transit status.', [
-                        'sale_id' => $sale->id,
-                        'stock_deducted_at' => $sale->stock_deducted_at,
-                        'stock_released_at' => $sale->stock_released_at,
-                    ]);
-                } elseif ($targetStatus === 'in_transit' && !empty($sale->stock_deducted_at)) {
-                    Log::info('Online order stock deduction skipped because it was already deducted.', [
-                        'sale_id' => $sale->id,
-                        'stock_deducted_at' => $sale->stock_deducted_at,
-                    ]);
-                } elseif (strtolower(trim($request->status)) === 'delivered') {
-                    $totalAmountOrder = ceil($sale->total_price + $sale->shipping_cost + $sale->total_tax - $sale->order_discount);
-                    $sale->sale_status = 1; // Completed
-                    $sale->payment_status = 4; // Paid  
-                    $sale->grand_total = $totalAmountOrder;
-                    $sale->paid_amount = $totalAmountOrder;
-                    $sale->save();
-                } elseif (strtolower(trim($request->status)) === 'returned') {
-                    if ($shouldReleaseReservation) {
-                        $this->releaseOnlineOrderReservation($sale);
-                        $sale->stock_released_at = now();
-                        $sale->stock_released_by = Auth::id();
-                        Log::info('Online order reservation released without physical stock deduction.', [
-                            'sale_id' => $sale->id,
-                            'target_status' => $targetStatus,
-                        ]);
-                    } elseif (!empty($sale->stock_deducted_at) && empty($sale->stock_returned_at)) {
-                        Log::info('Online order returned after stock deduction; physical stock restore requires separate return flow review.', [
-                            'sale_id' => $sale->id,
-                            'stock_deducted_at' => $sale->stock_deducted_at,
-                        ]);
-                    }
-
-                    $sale->sale_status = 4;
-                    $sale->save();
-                }
-            }
-
-            // Update tracking main status after stock validation/deduction succeeds.
-            $tracking->current_status = $targetStatus;
-            $tracking->save();
-
-            // Create new history entry
-            $tracking->histories()->create([
-                'tracking_id' => $tracking->id,
-                'status' => $targetStatus,
-                'note' => 'Order status changed to ' . ucfirst($targetStatus),
-                'created_at' => now(),
-            ]);
-
-            DB::commit();
-
-            return response()->json([
-                'success' => true,
-                'message' => 'Order status updated successfully.',
-            ]);
-        } catch (\Exception $e) {
-            if (DB::transactionLevel() > 0) {
-                DB::rollBack();
-            }
-            Log::error('Order status update failed: ' . $e->getMessage());
-
-            return response()->json([
-                'success' => false,
-                'message' => 'An error occurred while updating the order status.',
-            ]);
-        }
+        return response()->json(['success' => true, 'message' => 'Order updated.']);
     }
 
     private function validateOnlineOrderStock(Sale $sale): ?string
@@ -677,45 +494,64 @@ class OnlineOrderController extends Controller
     }
 
 
+    private function visibleWebsiteOrders()
+    {
+        $user = Auth::user();
+        $role = Role::findOrFail($user->role_id);
+        abort_unless($role->permissions->contains('name', 'sales-index') || $role->permissions->contains('name', 'online-orders'), 403);
+
+        return Sale::websiteOrders()->visibleToStaff($user);
+    }
+
+    private function websiteOrderForPayment($id, string $permission): Sale
+    {
+        $sale = $this->visibleWebsiteOrders()->lockForUpdate()->findOrFail($id);
+        abort_unless(Role::findOrFail(Auth::user()->role_id)->permissions->contains('name', $permission), 403);
+        if ($permission !== 'sale-payment-add') {
+            abort_if($this->hasLockedPaymentHistory($sale), 409, 'This order already has confirmed COD or a payout.');
+        }
+        return $sale;
+    }
+
+    private function hasLockedPaymentHistory(Sale $sale): bool
+    {
+        return $sale->courierReceipt()->exists()
+            || DB::table('online_order_payout_lines')->where('sale_id', $sale->id)->exists();
+    }
+
     private function applySaleFilters($query, Request $request)
     {
         $warehouse_id = $request->input('warehouse_id');
         $sale_status = $request->input('sale_status');
-        $tracking_status = $request->input('tracking_status');
         $payment_status = $request->input('payment_status');
-        $sale_type = $request->input('sale_type');
+        $deliveryStatus = $request->input('delivery_status', $request->input('tracking_status'));
         $payment_method = $request->input('payment_method');
-
-        if (Auth::user()->role_id > 2) {
-            if (config('staff_access') === 'own') {
-                $query->where('sales.user_id', Auth::id());
-            } elseif (config('staff_access') === 'warehouse') {
-                $query->where('sales.warehouse_id', Auth::user()->warehouse_id);
-            }
-        }
 
         if ($warehouse_id) {
             $query->where('sales.warehouse_id', $warehouse_id);
         }
-        if ($sale_status) {
+        if ((int) $sale_status === 2) {
+            $query->whereIn('sales.sale_status', [0, 2]);
+        } elseif ($sale_status) {
             $query->where('sales.sale_status', $sale_status);
         }
-        if ($tracking_status) {
-            $query->where('order_trackings.current_status', $tracking_status);
+        if ($deliveryStatus) {
+            $query->whereHas('tracking', fn ($tracking) => $tracking->where('current_status', $deliveryStatus));
         }
-        if ($payment_status) {
-            $query->where('sales.payment_status', $payment_status);
+        if (in_array((int) $payment_status, [1, 2, 3, 4], true)) {
+            $collected = Sale::onlineCollectedSql();
+            $query->whereRaw(match ((int) $payment_status) {
+                3 => "$collected > 0 AND $collected < ROUND(sales.grand_total, 2)",
+                4 => "$collected >= ROUND(sales.grand_total, 2)",
+                default => "$collected <= 0 AND ROUND(sales.grand_total, 2) > 0",
+            });
         }
-        if ($sale_type) {
-            $query->where('sales.sale_type', $sale_type);
-        }
-
         if ($payment_method) {
-            $query->join('payments', 'sales.id', '=', 'payments.sale_id')->where('payments.paying_method', $payment_method)->select('sales.*');
+            $query->whereHas('payments', fn ($payments) => $payments->where('paying_method', $payment_method));
         }
     }
 
-    private function formatSaleData($sale, $key, $fieldNames, $request)
+    private function formatSaleData(Sale $sale, array $fieldNames, array $permissions)
     {
         $display_total = $sale->grand_total > 0
             ? $sale->grand_total
@@ -724,11 +560,7 @@ class OnlineOrderController extends Controller
         $returnedQty = Product_Sale::where('sale_id', $sale->id)->sum('return_qty');
         $isPartiallyReturned = $returnedQty > 0 && (int) $sale->sale_status !== 4;
         $trackingStatus = (int) $sale->sale_status === 4 ? 'returned' : ($sale->tracking->current_status ?? null);
-        $paid_amount = $sale->paid_amount;
-
-        if (strtolower($trackingStatus) === 'delivered') {
-            $paid_amount = $display_total;
-        }
+        $paid_amount = $sale->onlineCollectedAmount();
 
         $nestedData['key']            = $sale->id;
         $nestedData['date']          = date(config('date_format'), strtotime($sale->created_at));
@@ -753,9 +585,7 @@ class OnlineOrderController extends Controller
                 default => 'secondary'
             };
             $statusText = ucfirst(str_replace('_', ' ', $trackingStatus));
-            if ($trackingStatus == 'delivered') {
-                $statusText = 'Delivered - Paid';
-            } elseif ($trackingStatus == 'returned') {
+            if ($trackingStatus == 'returned') {
                 $statusText = 'Returned';
             }
             $nestedData['status'] = '<span class="badge bg-' . $badgeColor . ' text-white">' . $statusText . '</span>';
@@ -765,7 +595,7 @@ class OnlineOrderController extends Controller
         } else {
             $nestedData['status'] = $sale->sale_status == 1 ? '<span class="badge bg-success text-white">Completed</span>' : '<span class="badge bg-warning text-white">Pending</span>';
         }
-        $nestedData['payment_status'] = $sale->payment_status || $sale->sale_status == 1 ? '<span class="badge bg-success text-white">Paid</span>' : '<span class="badge bg-danger text-white">Due</span>';
+        $nestedData['payment_status'] = $sale->onlinePaymentLabel();
 
         $nestedData['payment_method'] = $sale->payments->map(function ($payment) {
             return $payment->paying_method . '(' . $payment->amount . ')';
@@ -816,6 +646,23 @@ class OnlineOrderController extends Controller
             29 => $sale->payment_status,
         ];
 
+        $deletable = !$sale->needsDispatchStockReview() && !$sale->stock_deducted_at && !$sale->stock_reserved_at
+            && $sale->payments->isEmpty() && !$sale->courierReceipt
+            && in_array($trackingStatus, ['pending', 'assigned', 'processing'], true);
+        $delete = in_array('sales-delete', $permissions, true) && $deletable
+            ? '<li><form action="' . route('online-sales.destroy', $sale->id) . '" method="POST">' . csrf_field() . method_field('DELETE')
+                . '<button type="submit" class="btn btn-link" onclick="return confirm(\'Delete this online order?\')"><i class="dripicons-trash"></i> Delete</button></form></li>'
+            : '';
+        $paymentOptions = '';
+        if (in_array('sale-payment-index', $permissions, true)) {
+            $paymentOptions .= '<li><button type="button" class="btn btn-link get-payment" data-id="' . $sale->id . '">View direct payments</button></li>';
+        }
+        if (in_array('sale-payment-add', $permissions, true) && $sale->onlinePaymentLabel() !== 'Paid') {
+            $paymentOptions .= '<li><button type="button" class="btn btn-link add-payment" data-id="' . $sale->id
+                . '" data-toggle="modal" data-target="#add-payment">Add direct payment</button></li>';
+        }
+        $nestedData['deposit'] = (float) ($sale->customer?->deposit ?? 0) - (float) ($sale->customer?->expense ?? 0);
+        $nestedData['points'] = (float) ($sale->customer?->points ?? 0);
         $nestedData['options'] =
             '<div class="btn-group">
                 <button type="button" class="btn btn-default btn-sm dropdown-toggle" data-toggle="dropdown" aria-haspopup="true" aria-expanded="false"><i class="dripicons-gear"></i>
@@ -823,8 +670,8 @@ class OnlineOrderController extends Controller
                 <span class="sr-only">Toggle Dropdown</span>
                 </button>
                 <ul class="dropdown-menu edit-options dropdown-menu-right dropdown-default">
-                    <li><a href="' . route('online-sales.show', strtoupper($sale->reference_no)) . '" class="btn btn-link"><i class="dripicons-preview"></i> View</a></li>
-                    <li><form action="' . route('online-sales.destroy', $sale->id) . '" method="POST" style="display:inline;">' . csrf_field() . method_field("DELETE") . '<button type="submit" class="btn btn-link" onclick="return confirm(\'Are you sure?\')"><i class="dripicons-trash"></i> Delete</button></form></li>
+                    <li><a href="' . route('online-sales.show', $sale->reference_no) . '" class="btn btn-link"><i class="dripicons-preview"></i> View</a></li>
+                    ' . $delete . $paymentOptions . '
                     <li><a href="' .
             route('sale.invoice', $sale->id) .
             '" class="btn btn-link"><i class="fa fa-copy"></i> ' .
@@ -842,14 +689,15 @@ class OnlineOrderController extends Controller
 
     public function show($reference_no)
     {
-        $sale = Sale::with([
+        $sale = $this->visibleWebsiteOrders()->with([
+            'payments', 'courierReceipt',
             'customer',
             'biller',
             'warehouse',
             'user',
             'products',
             'productSales',
-            'tracking.histories',
+            'tracking.histories', 'tracking.rider',
         ])->where('reference_no', $reference_no)->first();
 
         if (!$sale) {
@@ -863,6 +711,7 @@ class OnlineOrderController extends Controller
 
     public function exportSalesExcel(Request $request)
     {
+        $visibleOrders = $this->visibleWebsiteOrders();
         try {
             // ini_set('memory_limit', '2G');
 
@@ -901,17 +750,17 @@ class OnlineOrderController extends Controller
             $endDate = $request->query('ending_date');
 
             // Eager load everything needed
-            $sales = Sale::with([
-                'biller:id,name',
+            $query = $visibleOrders->with([
+                'biller:id,name', 'payments', 'courierReceipt',
                 'customer:id,name,phone_number',
                 'products' => function ($q) {
                     $q->with(['brand:id,title', 'category:id,name']);
                 },
                 'tracking'
             ])
-                ->whereBetween('created_at', [$startDate, $endDate])
-                ->orderBy('created_at')
-                ->get();
+                ->whereBetween('sales.created_at', [$startDate . ' 00:00:00', $endDate . ' 23:59:59']);
+            $this->applySaleFilters($query, $request);
+            $sales = $query->orderBy('sales.created_at')->get();
 
             $unitCodes = DB::table('units')->pluck('unit_code', 'id');
 
@@ -986,7 +835,7 @@ class OnlineOrderController extends Controller
                     : ceil($sale->total_price + $sale->shipping_cost + $sale->total_tax - $sale->order_discount);
 
                 $trackingStatus = $sale->tracking->current_status ?? null;
-                $paid_amount = $sale->paid_amount;
+                $paid_amount = $sale->onlineCollectedAmount();
                 if (strtolower($trackingStatus) === 'delivered') {
                     $paid_amount = $display_total;
                 }
@@ -998,10 +847,10 @@ class OnlineOrderController extends Controller
                 $sheet->setCellValue("T{$startRow}", number_format($display_total - $totalCost, config('decimal')));
 
                 $paymentStatuses = [1 => 'Pending', 2 => 'Due', 3 => 'Partial'];
-                $sheet->setCellValue("U{$startRow}", $paymentStatuses[$sale->payment_status] ?? 'Paid');
+                $sheet->setCellValue("U{$startRow}", $sale->onlinePaymentLabel());
             }
 
-            $lastRow = $row - 1;
+            $lastRow = max(3, $row - 1);
 
             $sheet
                 ->getStyle("A3:D{$lastRow}")
@@ -1948,7 +1797,7 @@ class OnlineOrderController extends Controller
             $lims_warehouse_list = Warehouse::where('is_active', true)->get();
             $lims_biller_list = Biller::where('is_active', true)->get();
             $lims_tax_list = Tax::where('is_active', true)->get();
-            $lims_sale_data = Sale::find($id);
+            $lims_sale_data = $this->visibleWebsiteOrders()->findOrFail($id);
             $lims_product_sale_data = Product_Sale::where('sale_id', $id)->get();
 
             if ($lims_sale_data->exchange_rate) {
@@ -1968,7 +1817,7 @@ class OnlineOrderController extends Controller
         $data = $request->except('document');
         //return dd($data);
         $document = $request->document;
-        $lims_sale_data = Sale::find($id);
+        $lims_sale_data = $this->visibleWebsiteOrders()->findOrFail($id);
         // Website orders reserve stock only from the tracking transition to in_transit.
         $shouldSyncInventoryOnSaleEdit = $lims_sale_data && $lims_sale_data->sale_type !== 'website';
 
@@ -2395,159 +2244,161 @@ class OnlineOrderController extends Controller
 
     public function addPayment(Request $request)
     {
-        $data = $request->all();
-        if (!$data['amount']) {
-            $data['amount'] = 0.0;
-        }
-
-        $lims_sale_data = Sale::find($data['sale_id']);
-        $lims_customer_data = Customer::find($lims_sale_data->customer_id);
-        $lims_sale_data->paid_amount += $data['amount'];
-        $balance = $lims_sale_data->grand_total - $lims_sale_data->paid_amount;
-        if ($balance > 0 || $balance < 0) {
-            $lims_sale_data->payment_status = 2;
-        } elseif ($balance == 0) {
-            $lims_sale_data->payment_status = 4;
-        }
-
-        if ($data['paid_by_id'] == 1) {
-            $paying_method = 'Cash';
-        } elseif ($data['paid_by_id'] == 2) {
-            $paying_method = 'Gift Card';
-        } elseif ($data['paid_by_id'] == 3) {
-            $paying_method = 'Credit Card';
-        } elseif ($data['paid_by_id'] == 4) {
-            $paying_method = 'Cheque';
-        } elseif ($data['paid_by_id'] == 5) {
-            $paying_method = 'Paypal';
-        } elseif ($data['paid_by_id'] == 6) {
-            $paying_method = 'Deposit';
-        } elseif ($data['paid_by_id'] == 7) {
-            $paying_method = 'Points';
-        }
-
-        $cash_register_data = CashRegister::where([['user_id', Auth::id()], ['warehouse_id', $lims_sale_data->warehouse_id], ['status', true]])->first();
-
-        $lims_payment_data = new Payment();
-        $lims_payment_data->user_id = Auth::id();
-        $lims_payment_data->sale_id = $lims_sale_data->id;
-        if ($cash_register_data) {
-            $lims_payment_data->cash_register_id = $cash_register_data->id;
-        }
-        $lims_payment_data->account_id = $data['account_id'];
-        $data['payment_reference'] = 'spr-' . date('Ymd') . '-' . date('his');
-        $lims_payment_data->payment_reference = $data['payment_reference'];
-        $lims_payment_data->amount = $data['amount'];
-        $lims_payment_data->change = $data['paying_amount'] - $data['amount'];
-        $lims_payment_data->paying_method = $paying_method;
-        $lims_payment_data->payment_note = $data['payment_note'];
-        $lims_payment_data->payment_receiver = $data['payment_receiver'];
-        $lims_payment_data->save();
-        $lims_sale_data->save();
-
-        $lims_payment_data = Payment::latest()->first();
-        $data['payment_id'] = $lims_payment_data->id;
-
-        if ($paying_method == 'Gift Card') {
-            $lims_gift_card_data = GiftCard::find($data['gift_card_id']);
-            $lims_gift_card_data->expense += $data['amount'];
-            $lims_gift_card_data->save();
-            PaymentWithGiftCard::create($data);
-        } elseif ($paying_method == 'Credit Card') {
-            $lims_pos_setting_data = PosSetting::latest()->first();
-            if ($lims_pos_setting_data->stripe_secret_key) {
-                Stripe::setApiKey($lims_pos_setting_data->stripe_secret_key);
-                $token = $data['stripeToken'];
-                $amount = $data['amount'];
-
-                $lims_payment_with_credit_card_data = PaymentWithCreditCard::where('customer_id', $lims_sale_data->customer_id)->first();
-
-                if (!$lims_payment_with_credit_card_data) {
-                    // Create a Customer:
-                    $customer = \Stripe\Customer::create([
-                        'source' => $token,
-                    ]);
-
-                    // Charge the Customer instead of the card:
-                    $charge = \Stripe\Charge::create([
-                        'amount' => $amount * 100,
-                        'currency' => 'usd',
-                        'customer' => $customer->id,
-                    ]);
-                    $data['customer_stripe_id'] = $customer->id;
-                } else {
-                    $customer_id = $lims_payment_with_credit_card_data->customer_stripe_id;
-
-                    $charge = \Stripe\Charge::create([
-                        'amount' => $amount * 100,
-                        'currency' => 'usd',
-                        'customer' => $customer_id, // Previously stored, then retrieved
-                    ]);
-                    $data['customer_stripe_id'] = $customer_id;
-                }
-                $data['customer_id'] = $lims_sale_data->customer_id;
-                $data['charge_id'] = $charge->id;
-                PaymentWithCreditCard::create($data);
+        return DB::transaction(function () use ($request) {
+            $data = $request->all();
+            $request->validate(['sale_id' => 'required|integer', 'amount' => 'required|numeric|gt:0']);
+            $lims_sale_data = $this->websiteOrderForPayment($data['sale_id'], 'sale-payment-add');
+            $amount = round((float) $data['amount'], 2);
+            $collected = $lims_sale_data->onlineCollectedAmount();
+            $balance = round($lims_sale_data->grand_total - $collected - $amount, 2);
+            if ($amount <= 0 || $balance < 0) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['amount' => 'The payment cannot exceed this order’s balance.']);
             }
-        } elseif ($paying_method == 'Cheque') {
-            PaymentWithCheque::create($data);
-        } elseif ($paying_method == 'Paypal') {
-            $provider = new ExpressCheckout();
-            $paypal_data['items'] = [];
-            $paypal_data['items'][] = [
-                'name' => 'Paid Amount',
-                'price' => $data['amount'],
-                'qty' => 1,
-            ];
-            $paypal_data['invoice_id'] = $lims_payment_data->payment_reference;
-            $paypal_data['invoice_description'] = "Reference: {$paypal_data['invoice_id']}";
-            $paypal_data['return_url'] = url('/sale/paypalPaymentSuccess/' . $lims_payment_data->id);
-            $paypal_data['cancel_url'] = url('/sale');
+            $data['amount'] = $amount;
+            $lims_sale_data->paid_amount = $collected + $amount;
+            $lims_sale_data->payment_status = $balance === 0.0 ? 4 : 3;
+            $lims_customer_data = Customer::findOrFail($lims_sale_data->customer_id);
 
-            $total = 0;
-            foreach ($paypal_data['items'] as $item) {
-                $total += $item['price'] * $item['qty'];
+            if ($data['paid_by_id'] == 1) {
+                $paying_method = 'Cash';
+            } elseif ($data['paid_by_id'] == 2) {
+                $paying_method = 'Gift Card';
+            } elseif ($data['paid_by_id'] == 3) {
+                $paying_method = 'Credit Card';
+            } elseif ($data['paid_by_id'] == 4) {
+                $paying_method = 'Cheque';
+            } elseif ($data['paid_by_id'] == 5) {
+                $paying_method = 'Paypal';
+            } elseif ($data['paid_by_id'] == 6) {
+                $paying_method = 'Deposit';
+            } elseif ($data['paid_by_id'] == 7) {
+                $paying_method = 'Points';
             }
 
-            $paypal_data['total'] = $total;
-            $response = $provider->setExpressCheckout($paypal_data);
-            return redirect($response['paypal_link']);
-        } elseif ($paying_method == 'Deposit') {
-            $lims_customer_data->expense += $data['amount'];
-            $lims_customer_data->save();
-        } elseif ($paying_method == 'Points') {
-            $lims_reward_point_setting_data = RewardPointSetting::latest()->first();
-            $used_points = ceil($data['amount'] / $lims_reward_point_setting_data->per_point_amount);
+            $cash_register_data = CashRegister::where([['user_id', Auth::id()], ['warehouse_id', $lims_sale_data->warehouse_id], ['status', true]])->first();
 
-            $lims_payment_data->used_points = $used_points;
+            $lims_payment_data = new Payment();
+            $lims_payment_data->user_id = Auth::id();
+            $lims_payment_data->sale_id = $lims_sale_data->id;
+            if ($cash_register_data) {
+                $lims_payment_data->cash_register_id = $cash_register_data->id;
+            }
+            $lims_payment_data->account_id = $data['account_id'];
+            $data['payment_reference'] = 'spr-' . date('Ymd') . '-' . date('his');
+            $lims_payment_data->payment_reference = $data['payment_reference'];
+            $lims_payment_data->amount = $data['amount'];
+            $lims_payment_data->change = $data['paying_amount'] - $data['amount'];
+            $lims_payment_data->paying_method = $paying_method;
+            $lims_payment_data->payment_note = $data['payment_note'];
+            $lims_payment_data->payment_receiver = $data['payment_receiver'];
             $lims_payment_data->save();
+            $lims_sale_data->save();
 
-            $lims_customer_data->points -= $used_points;
-            $lims_customer_data->save();
-        }
-        $message = 'Payment created successfully';
-        $mail_setting = MailSetting::latest()->first();
-        if ($lims_customer_data->email && $mail_setting) {
-            $mail_data['email'] = $lims_customer_data->email;
-            $mail_data['sale_reference'] = $lims_sale_data->reference_no;
-            $mail_data['payment_reference'] = $lims_payment_data->payment_reference;
-            $mail_data['payment_method'] = $lims_payment_data->paying_method;
-            $mail_data['grand_total'] = $lims_sale_data->grand_total;
-            $mail_data['paid_amount'] = $lims_payment_data->amount;
-            $mail_data['currency'] = config('currency');
-            $mail_data['due'] = $balance;
-            $this->setMailInfo($mail_setting);
-            try {
-                Mail::to($mail_data['email'])->send(new PaymentDetails($mail_data));
-            } catch (\Exception $e) {
-                $message = 'Payment created successfully. Please setup your <a href="setting/mail_setting">mail setting</a> to send mail.';
+            $data['payment_id'] = $lims_payment_data->id;
+
+            if ($paying_method == 'Gift Card') {
+                $lims_gift_card_data = GiftCard::find($data['gift_card_id']);
+                $lims_gift_card_data->expense += $data['amount'];
+                $lims_gift_card_data->save();
+                PaymentWithGiftCard::create($data);
+            } elseif ($paying_method == 'Credit Card') {
+                $lims_pos_setting_data = PosSetting::latest()->first();
+                if ($lims_pos_setting_data->stripe_secret_key) {
+                    Stripe::setApiKey($lims_pos_setting_data->stripe_secret_key);
+                    $token = $data['stripeToken'];
+                    $amount = $data['amount'];
+
+                    $lims_payment_with_credit_card_data = PaymentWithCreditCard::where('customer_id', $lims_sale_data->customer_id)->first();
+
+                    if (!$lims_payment_with_credit_card_data) {
+                        // Create a Customer:
+                        $customer = \Stripe\Customer::create([
+                            'source' => $token,
+                        ]);
+
+                        // Charge the Customer instead of the card:
+                        $charge = \Stripe\Charge::create([
+                            'amount' => $amount * 100,
+                            'currency' => 'usd',
+                            'customer' => $customer->id,
+                        ]);
+                        $data['customer_stripe_id'] = $customer->id;
+                    } else {
+                        $customer_id = $lims_payment_with_credit_card_data->customer_stripe_id;
+
+                        $charge = \Stripe\Charge::create([
+                            'amount' => $amount * 100,
+                            'currency' => 'usd',
+                            'customer' => $customer_id, // Previously stored, then retrieved
+                        ]);
+                        $data['customer_stripe_id'] = $customer_id;
+                    }
+                    $data['customer_id'] = $lims_sale_data->customer_id;
+                    $data['charge_id'] = $charge->id;
+                    PaymentWithCreditCard::create($data);
+                }
+            } elseif ($paying_method == 'Cheque') {
+                PaymentWithCheque::create($data);
+            } elseif ($paying_method == 'Paypal') {
+                $provider = new ExpressCheckout();
+                $paypal_data['items'] = [];
+                $paypal_data['items'][] = [
+                    'name' => 'Paid Amount',
+                    'price' => $data['amount'],
+                    'qty' => 1,
+                ];
+                $paypal_data['invoice_id'] = $lims_payment_data->payment_reference;
+                $paypal_data['invoice_description'] = "Reference: {$paypal_data['invoice_id']}";
+                $paypal_data['return_url'] = url('/sale/paypalPaymentSuccess/' . $lims_payment_data->id);
+                $paypal_data['cancel_url'] = url('/sale');
+
+                $total = 0;
+                foreach ($paypal_data['items'] as $item) {
+                    $total += $item['price'] * $item['qty'];
+                }
+
+                $paypal_data['total'] = $total;
+                $response = $provider->setExpressCheckout($paypal_data);
+                return redirect($response['paypal_link']);
+            } elseif ($paying_method == 'Deposit') {
+                $lims_customer_data->expense += $data['amount'];
+                $lims_customer_data->save();
+            } elseif ($paying_method == 'Points') {
+                $lims_reward_point_setting_data = RewardPointSetting::latest()->first();
+                $used_points = ceil($data['amount'] / $lims_reward_point_setting_data->per_point_amount);
+
+                $lims_payment_data->used_points = $used_points;
+                $lims_payment_data->save();
+
+                $lims_customer_data->points -= $used_points;
+                $lims_customer_data->save();
             }
-        }
-        return redirect('sales')->with('message', $message);
+            $message = 'Payment created successfully';
+            $mail_setting = MailSetting::latest()->first();
+            if ($lims_customer_data->email && $mail_setting) {
+                $mail_data['email'] = $lims_customer_data->email;
+                $mail_data['sale_reference'] = $lims_sale_data->reference_no;
+                $mail_data['payment_reference'] = $lims_payment_data->payment_reference;
+                $mail_data['payment_method'] = $lims_payment_data->paying_method;
+                $mail_data['grand_total'] = $lims_sale_data->grand_total;
+                $mail_data['paid_amount'] = $lims_payment_data->amount;
+                $mail_data['currency'] = config('currency');
+                $mail_data['due'] = $balance;
+                $this->setMailInfo($mail_setting);
+                try {
+                    Mail::to($mail_data['email'])->send(new PaymentDetails($mail_data));
+                } catch (\Exception $e) {
+                    $message = 'Payment created successfully. Please setup your <a href="setting/mail_setting">mail setting</a> to send mail.';
+                }
+            }
+            return redirect()->route('online-sales.index')->with('message', $message);
+        });
     }
 
     public function getPayment($id)
     {
+        $order = $this->visibleWebsiteOrders()->findOrFail($id);
+        abort_unless(Role::findOrFail(Auth::user()->role_id)->permissions->contains('name', 'sale-payment-index'), 403);
         $lims_payment_list = Payment::where('sale_id', $id)->get();
         $date = [];
         $payment_reference = [];
@@ -2603,248 +2454,255 @@ class OnlineOrderController extends Controller
         $payments[] = $account_name;
         $payments[] = $account_id;
         $payments[] = $payment_receiver;
+        $payments[] = $this->hasLockedPaymentHistory($order);
 
         return $payments;
     }
 
     public function updatePayment(Request $request)
     {
-        $data = $request->all();
-        //return $data;
-        $lims_payment_data = Payment::find($data['payment_id']);
-        $lims_sale_data = Sale::find($lims_payment_data->sale_id);
-        $lims_customer_data = Customer::find($lims_sale_data->customer_id);
-        //updating sale table
-        $amount_dif = $lims_payment_data->amount - $data['edit_amount'];
-        $lims_sale_data->paid_amount = $lims_sale_data->paid_amount - $amount_dif;
-        $balance = $lims_sale_data->grand_total - $lims_sale_data->paid_amount;
-        if ($balance > 0 || $balance < 0) {
-            $lims_sale_data->payment_status = 2;
-        } elseif ($balance == 0) {
-            $lims_sale_data->payment_status = 4;
-        }
-        $lims_sale_data->save();
-
-        if ($lims_payment_data->paying_method == 'Deposit') {
-            $lims_customer_data->expense -= $lims_payment_data->amount;
-            $lims_customer_data->save();
-        } elseif ($lims_payment_data->paying_method == 'Points') {
-            $lims_customer_data->points += $lims_payment_data->used_points;
-            $lims_customer_data->save();
-            $lims_payment_data->used_points = 0;
-        }
-        if ($data['edit_paid_by_id'] == 1) {
-            $lims_payment_data->paying_method = 'Cash';
-        } elseif ($data['edit_paid_by_id'] == 2) {
-            if ($lims_payment_data->paying_method == 'Gift Card') {
-                $lims_payment_gift_card_data = PaymentWithGiftCard::where('payment_id', $data['payment_id'])->first();
-
-                $lims_gift_card_data = GiftCard::find($lims_payment_gift_card_data->gift_card_id);
-                $lims_gift_card_data->expense -= $lims_payment_data->amount;
-                $lims_gift_card_data->save();
-
-                $lims_gift_card_data = GiftCard::find($data['gift_card_id']);
-                $lims_gift_card_data->expense += $data['edit_amount'];
-                $lims_gift_card_data->save();
-
-                $lims_payment_gift_card_data->gift_card_id = $data['gift_card_id'];
-                $lims_payment_gift_card_data->save();
-            } else {
-                $lims_payment_data->paying_method = 'Gift Card';
-                $lims_gift_card_data = GiftCard::find($data['gift_card_id']);
-                $lims_gift_card_data->expense += $data['edit_amount'];
-                $lims_gift_card_data->save();
-                PaymentWithGiftCard::create($data);
+        return DB::transaction(function () use ($request) {
+            $data = $request->all();
+            //return $data;
+            $lims_payment_data = Payment::find($data['payment_id']);
+            $lims_sale_data = $this->websiteOrderForPayment($lims_payment_data->sale_id, 'sale-payment-edit');
+            $lims_sale_data->paid_amount = $lims_sale_data->payments()->sum('amount');
+            $lims_customer_data = Customer::find($lims_sale_data->customer_id);
+            //updating sale table
+            $amount_dif = $lims_payment_data->amount - $data['edit_amount'];
+            $lims_sale_data->paid_amount = $lims_sale_data->paid_amount - $amount_dif;
+            $balance = $lims_sale_data->grand_total - $lims_sale_data->paid_amount;
+            if ($balance > 0 || $balance < 0) {
+                $lims_sale_data->payment_status = 2;
+            } elseif ($balance == 0) {
+                $lims_sale_data->payment_status = 4;
             }
-        } elseif ($data['edit_paid_by_id'] == 3) {
-            $lims_pos_setting_data = PosSetting::latest()->first();
-            if ($lims_pos_setting_data->stripe_secret_key) {
-                Stripe::setApiKey($lims_pos_setting_data->stripe_secret_key);
-                if ($lims_payment_data->paying_method == 'Credit Card') {
-                    $lims_payment_with_credit_card_data = PaymentWithCreditCard::where('payment_id', $lims_payment_data->id)->first();
+            $lims_sale_data->save();
 
-                    \Stripe\Refund::create([
-                        'charge' => $lims_payment_with_credit_card_data->charge_id,
-                    ]);
+            if ($lims_payment_data->paying_method == 'Deposit') {
+                $lims_customer_data->expense -= $lims_payment_data->amount;
+                $lims_customer_data->save();
+            } elseif ($lims_payment_data->paying_method == 'Points') {
+                $lims_customer_data->points += $lims_payment_data->used_points;
+                $lims_customer_data->save();
+                $lims_payment_data->used_points = 0;
+            }
+            if ($data['edit_paid_by_id'] == 1) {
+                $lims_payment_data->paying_method = 'Cash';
+            } elseif ($data['edit_paid_by_id'] == 2) {
+                if ($lims_payment_data->paying_method == 'Gift Card') {
+                    $lims_payment_gift_card_data = PaymentWithGiftCard::where('payment_id', $data['payment_id'])->first();
 
-                    $customer_id = $lims_payment_with_credit_card_data->customer_stripe_id;
+                    $lims_gift_card_data = GiftCard::find($lims_payment_gift_card_data->gift_card_id);
+                    $lims_gift_card_data->expense -= $lims_payment_data->amount;
+                    $lims_gift_card_data->save();
 
-                    $charge = \Stripe\Charge::create([
-                        'amount' => $data['edit_amount'] * 100,
-                        'currency' => 'usd',
-                        'customer' => $customer_id,
-                    ]);
-                    $lims_payment_with_credit_card_data->charge_id = $charge->id;
-                    $lims_payment_with_credit_card_data->save();
+                    $lims_gift_card_data = GiftCard::find($data['gift_card_id']);
+                    $lims_gift_card_data->expense += $data['edit_amount'];
+                    $lims_gift_card_data->save();
+
+                    $lims_payment_gift_card_data->gift_card_id = $data['gift_card_id'];
+                    $lims_payment_gift_card_data->save();
                 } else {
-                    $token = $data['stripeToken'];
-                    $amount = $data['edit_amount'];
-                    $lims_payment_with_credit_card_data = PaymentWithCreditCard::where('customer_id', $lims_sale_data->customer_id)->first();
+                    $lims_payment_data->paying_method = 'Gift Card';
+                    $lims_gift_card_data = GiftCard::find($data['gift_card_id']);
+                    $lims_gift_card_data->expense += $data['edit_amount'];
+                    $lims_gift_card_data->save();
+                    PaymentWithGiftCard::create($data);
+                }
+            } elseif ($data['edit_paid_by_id'] == 3) {
+                $lims_pos_setting_data = PosSetting::latest()->first();
+                if ($lims_pos_setting_data->stripe_secret_key) {
+                    Stripe::setApiKey($lims_pos_setting_data->stripe_secret_key);
+                    if ($lims_payment_data->paying_method == 'Credit Card') {
+                        $lims_payment_with_credit_card_data = PaymentWithCreditCard::where('payment_id', $lims_payment_data->id)->first();
 
-                    if (!$lims_payment_with_credit_card_data) {
-                        $customer = \Stripe\Customer::create([
-                            'source' => $token,
+                        \Stripe\Refund::create([
+                            'charge' => $lims_payment_with_credit_card_data->charge_id,
                         ]);
 
-                        $charge = \Stripe\Charge::create([
-                            'amount' => $amount * 100,
-                            'currency' => 'usd',
-                            'customer' => $customer->id,
-                        ]);
-                        $data['customer_stripe_id'] = $customer->id;
-                    } else {
                         $customer_id = $lims_payment_with_credit_card_data->customer_stripe_id;
 
                         $charge = \Stripe\Charge::create([
-                            'amount' => $amount * 100,
+                            'amount' => $data['edit_amount'] * 100,
                             'currency' => 'usd',
                             'customer' => $customer_id,
                         ]);
-                        $data['customer_stripe_id'] = $customer_id;
+                        $lims_payment_with_credit_card_data->charge_id = $charge->id;
+                        $lims_payment_with_credit_card_data->save();
+                    } else {
+                        $token = $data['stripeToken'];
+                        $amount = $data['edit_amount'];
+                        $lims_payment_with_credit_card_data = PaymentWithCreditCard::where('customer_id', $lims_sale_data->customer_id)->first();
+
+                        if (!$lims_payment_with_credit_card_data) {
+                            $customer = \Stripe\Customer::create([
+                                'source' => $token,
+                            ]);
+
+                            $charge = \Stripe\Charge::create([
+                                'amount' => $amount * 100,
+                                'currency' => 'usd',
+                                'customer' => $customer->id,
+                            ]);
+                            $data['customer_stripe_id'] = $customer->id;
+                        } else {
+                            $customer_id = $lims_payment_with_credit_card_data->customer_stripe_id;
+
+                            $charge = \Stripe\Charge::create([
+                                'amount' => $amount * 100,
+                                'currency' => 'usd',
+                                'customer' => $customer_id,
+                            ]);
+                            $data['customer_stripe_id'] = $customer_id;
+                        }
+                        $data['customer_id'] = $lims_sale_data->customer_id;
+                        $data['charge_id'] = $charge->id;
+                        PaymentWithCreditCard::create($data);
                     }
-                    $data['customer_id'] = $lims_sale_data->customer_id;
-                    $data['charge_id'] = $charge->id;
-                    PaymentWithCreditCard::create($data);
                 }
-            }
-            $lims_payment_data->paying_method = 'Credit Card';
-        } elseif ($data['edit_paid_by_id'] == 4) {
-            if ($lims_payment_data->paying_method == 'Cheque') {
-                $lims_payment_cheque_data = PaymentWithCheque::where('payment_id', $data['payment_id'])->first();
-                if ($lims_payment_cheque_data) {
-                    $lims_payment_cheque_data->cheque_no = $data['edit_cheque_no'];
-                    $lims_payment_cheque_data->save();
-                } elseif ($data['edit_cheque_no']) {
-                    PaymentWithCheque::create([
-                        'payment_id' => $lims_payment_data->id,
-                        'cheque_no' => $data['edit_cheque_no'],
-                    ]);
+                $lims_payment_data->paying_method = 'Credit Card';
+            } elseif ($data['edit_paid_by_id'] == 4) {
+                if ($lims_payment_data->paying_method == 'Cheque') {
+                    $lims_payment_cheque_data = PaymentWithCheque::where('payment_id', $data['payment_id'])->first();
+                    if ($lims_payment_cheque_data) {
+                        $lims_payment_cheque_data->cheque_no = $data['edit_cheque_no'];
+                        $lims_payment_cheque_data->save();
+                    } elseif ($data['edit_cheque_no']) {
+                        PaymentWithCheque::create([
+                            'payment_id' => $lims_payment_data->id,
+                            'cheque_no' => $data['edit_cheque_no'],
+                        ]);
+                    }
+                } else {
+                    $lims_payment_data->paying_method = 'Cheque';
+                    $data['cheque_no'] = $data['edit_cheque_no'];
+                    PaymentWithCheque::create($data);
                 }
-            } else {
-                $lims_payment_data->paying_method = 'Cheque';
-                $data['cheque_no'] = $data['edit_cheque_no'];
-                PaymentWithCheque::create($data);
+            } elseif ($data['edit_paid_by_id'] == 5) {
+                //updating payment data
+                $lims_payment_data->amount = $data['edit_amount'];
+                $lims_payment_data->paying_method = 'Paypal';
+                $lims_payment_data->payment_note = $data['edit_payment_note'];
+                $lims_payment_data->save();
+
+                $provider = new ExpressCheckout();
+                $paypal_data['items'] = [];
+                $paypal_data['items'][] = [
+                    'name' => 'Paid Amount',
+                    'price' => $data['edit_amount'],
+                    'qty' => 1,
+                ];
+                $paypal_data['invoice_id'] = $lims_payment_data->payment_reference;
+                $paypal_data['invoice_description'] = "Reference: {$paypal_data['invoice_id']}";
+                $paypal_data['return_url'] = url('/sale/paypalPaymentSuccess/' . $lims_payment_data->id);
+                $paypal_data['cancel_url'] = url('/sale');
+
+                $total = 0;
+                foreach ($paypal_data['items'] as $item) {
+                    $total += $item['price'] * $item['qty'];
+                }
+
+                $paypal_data['total'] = $total;
+                $response = $provider->setExpressCheckout($paypal_data);
+                return redirect($response['paypal_link']);
+            } elseif ($data['edit_paid_by_id'] == 6) {
+                $lims_payment_data->paying_method = 'Deposit';
+                $lims_customer_data->expense += $data['edit_amount'];
+                $lims_customer_data->save();
+            } elseif ($data['edit_paid_by_id'] == 7) {
+                $lims_payment_data->paying_method = 'Points';
+                $lims_reward_point_setting_data = RewardPointSetting::latest()->first();
+                $used_points = ceil($data['edit_amount'] / $lims_reward_point_setting_data->per_point_amount);
+                $lims_payment_data->used_points = $used_points;
+                $lims_customer_data->points -= $used_points;
+                $lims_customer_data->save();
             }
-        } elseif ($data['edit_paid_by_id'] == 5) {
             //updating payment data
+            $lims_payment_data->account_id = $data['account_id'];
             $lims_payment_data->amount = $data['edit_amount'];
-            $lims_payment_data->paying_method = 'Paypal';
+            $lims_payment_data->change = $data['edit_paying_amount'] - $data['edit_amount'];
             $lims_payment_data->payment_note = $data['edit_payment_note'];
+            $lims_payment_data->payment_note = $data['edit_payment_note'];
+            $lims_payment_data->payment_receiver = $data['payment_receiver'];
             $lims_payment_data->save();
-
-            $provider = new ExpressCheckout();
-            $paypal_data['items'] = [];
-            $paypal_data['items'][] = [
-                'name' => 'Paid Amount',
-                'price' => $data['edit_amount'],
-                'qty' => 1,
-            ];
-            $paypal_data['invoice_id'] = $lims_payment_data->payment_reference;
-            $paypal_data['invoice_description'] = "Reference: {$paypal_data['invoice_id']}";
-            $paypal_data['return_url'] = url('/sale/paypalPaymentSuccess/' . $lims_payment_data->id);
-            $paypal_data['cancel_url'] = url('/sale');
-
-            $total = 0;
-            foreach ($paypal_data['items'] as $item) {
-                $total += $item['price'] * $item['qty'];
+            $message = 'Payment updated successfully';
+            //collecting male data
+            $mail_setting = MailSetting::latest()->first();
+            if ($lims_customer_data->email && $mail_setting) {
+                $mail_data['email'] = $lims_customer_data->email;
+                $mail_data['sale_reference'] = $lims_sale_data->reference_no;
+                $mail_data['payment_reference'] = $lims_payment_data->payment_reference;
+                $mail_data['payment_method'] = $lims_payment_data->paying_method;
+                $mail_data['grand_total'] = $lims_sale_data->grand_total;
+                $mail_data['paid_amount'] = $lims_payment_data->amount;
+                $mail_data['currency'] = config('currency');
+                $mail_data['due'] = $balance;
+                $this->setMailInfo($mail_setting);
+                try {
+                    Mail::to($mail_data['email'])->send(new PaymentDetails($mail_data));
+                } catch (\Exception $e) {
+                    $message = 'Payment updated successfully. Please setup your <a href="setting/mail_setting">mail setting</a> to send mail.';
+                }
             }
-
-            $paypal_data['total'] = $total;
-            $response = $provider->setExpressCheckout($paypal_data);
-            return redirect($response['paypal_link']);
-        } elseif ($data['edit_paid_by_id'] == 6) {
-            $lims_payment_data->paying_method = 'Deposit';
-            $lims_customer_data->expense += $data['edit_amount'];
-            $lims_customer_data->save();
-        } elseif ($data['edit_paid_by_id'] == 7) {
-            $lims_payment_data->paying_method = 'Points';
-            $lims_reward_point_setting_data = RewardPointSetting::latest()->first();
-            $used_points = ceil($data['edit_amount'] / $lims_reward_point_setting_data->per_point_amount);
-            $lims_payment_data->used_points = $used_points;
-            $lims_customer_data->points -= $used_points;
-            $lims_customer_data->save();
-        }
-        //updating payment data
-        $lims_payment_data->account_id = $data['account_id'];
-        $lims_payment_data->amount = $data['edit_amount'];
-        $lims_payment_data->change = $data['edit_paying_amount'] - $data['edit_amount'];
-        $lims_payment_data->payment_note = $data['edit_payment_note'];
-        $lims_payment_data->payment_note = $data['edit_payment_note'];
-        $lims_payment_data->payment_receiver = $data['payment_receiver'];
-        $lims_payment_data->save();
-        $message = 'Payment updated successfully';
-        //collecting male data
-        $mail_setting = MailSetting::latest()->first();
-        if ($lims_customer_data->email && $mail_setting) {
-            $mail_data['email'] = $lims_customer_data->email;
-            $mail_data['sale_reference'] = $lims_sale_data->reference_no;
-            $mail_data['payment_reference'] = $lims_payment_data->payment_reference;
-            $mail_data['payment_method'] = $lims_payment_data->paying_method;
-            $mail_data['grand_total'] = $lims_sale_data->grand_total;
-            $mail_data['paid_amount'] = $lims_payment_data->amount;
-            $mail_data['currency'] = config('currency');
-            $mail_data['due'] = $balance;
-            $this->setMailInfo($mail_setting);
-            try {
-                Mail::to($mail_data['email'])->send(new PaymentDetails($mail_data));
-            } catch (\Exception $e) {
-                $message = 'Payment updated successfully. Please setup your <a href="setting/mail_setting">mail setting</a> to send mail.';
-            }
-        }
-        return redirect('sales')->with('message', $message);
+            return redirect()->route('online-sales.index')->with('message', $message);
+        });
     }
 
     public function deletePayment(Request $request)
     {
-        $lims_payment_data = Payment::find($request['id']);
-        $lims_sale_data = Sale::where('id', $lims_payment_data->sale_id)->first();
-        $lims_sale_data->paid_amount -= $lims_payment_data->amount;
-        $balance = $lims_sale_data->grand_total - $lims_sale_data->paid_amount;
-        if ($balance > 0 || $balance < 0) {
-            $lims_sale_data->payment_status = 2;
-        } elseif ($balance == 0) {
-            $lims_sale_data->payment_status = 4;
-        }
-        $lims_sale_data->save();
-
-        if ($lims_payment_data->paying_method == 'Gift Card') {
-            $lims_payment_gift_card_data = PaymentWithGiftCard::where('payment_id', $request['id'])->first();
-            $lims_gift_card_data = GiftCard::find($lims_payment_gift_card_data->gift_card_id);
-            $lims_gift_card_data->expense -= $lims_payment_data->amount;
-            $lims_gift_card_data->save();
-            $lims_payment_gift_card_data->delete();
-        } elseif ($lims_payment_data->paying_method == 'Credit Card') {
-            $lims_pos_setting_data = PosSetting::latest()->first();
-            if ($lims_pos_setting_data->stripe_secret_key) {
-                $lims_payment_with_credit_card_data = PaymentWithCreditCard::where('payment_id', $request['id'])->first();
-                Stripe::setApiKey($lims_pos_setting_data->stripe_secret_key);
-                \Stripe\Refund::create([
-                    'charge' => $lims_payment_with_credit_card_data->charge_id,
-                ]);
-
-                $lims_payment_with_credit_card_data->delete();
+        return DB::transaction(function () use ($request) {
+            $lims_payment_data = Payment::find($request['id']);
+            $lims_sale_data = $this->websiteOrderForPayment($lims_payment_data->sale_id, 'sale-payment-delete');
+            $lims_sale_data->paid_amount = $lims_sale_data->payments()->sum('amount');
+            $lims_sale_data->paid_amount -= $lims_payment_data->amount;
+            $balance = $lims_sale_data->grand_total - $lims_sale_data->paid_amount;
+            if ($balance > 0 || $balance < 0) {
+                $lims_sale_data->payment_status = 2;
+            } elseif ($balance == 0) {
+                $lims_sale_data->payment_status = 4;
             }
-        } elseif ($lims_payment_data->paying_method == 'Cheque') {
-            $lims_payment_cheque_data = PaymentWithCheque::where('payment_id', $request['id'])->first();
-            $lims_payment_cheque_data->delete();
-        } elseif ($lims_payment_data->paying_method == 'Paypal') {
-            $lims_payment_paypal_data = PaymentWithPaypal::where('payment_id', $request['id'])->first();
-            if ($lims_payment_paypal_data) {
-                $provider = new ExpressCheckout();
-                $response = $provider->refundTransaction($lims_payment_paypal_data->transaction_id);
-                $lims_payment_paypal_data->delete();
+            $lims_sale_data->save();
+
+            if ($lims_payment_data->paying_method == 'Gift Card') {
+                $lims_payment_gift_card_data = PaymentWithGiftCard::where('payment_id', $request['id'])->first();
+                $lims_gift_card_data = GiftCard::find($lims_payment_gift_card_data->gift_card_id);
+                $lims_gift_card_data->expense -= $lims_payment_data->amount;
+                $lims_gift_card_data->save();
+                $lims_payment_gift_card_data->delete();
+            } elseif ($lims_payment_data->paying_method == 'Credit Card') {
+                $lims_pos_setting_data = PosSetting::latest()->first();
+                if ($lims_pos_setting_data->stripe_secret_key) {
+                    $lims_payment_with_credit_card_data = PaymentWithCreditCard::where('payment_id', $request['id'])->first();
+                    Stripe::setApiKey($lims_pos_setting_data->stripe_secret_key);
+                    \Stripe\Refund::create([
+                        'charge' => $lims_payment_with_credit_card_data->charge_id,
+                    ]);
+
+                    $lims_payment_with_credit_card_data->delete();
+                }
+            } elseif ($lims_payment_data->paying_method == 'Cheque') {
+                $lims_payment_cheque_data = PaymentWithCheque::where('payment_id', $request['id'])->first();
+                $lims_payment_cheque_data->delete();
+            } elseif ($lims_payment_data->paying_method == 'Paypal') {
+                $lims_payment_paypal_data = PaymentWithPaypal::where('payment_id', $request['id'])->first();
+                if ($lims_payment_paypal_data) {
+                    $provider = new ExpressCheckout();
+                    $response = $provider->refundTransaction($lims_payment_paypal_data->transaction_id);
+                    $lims_payment_paypal_data->delete();
+                }
+            } elseif ($lims_payment_data->paying_method == 'Deposit') {
+                $lims_customer_data = Customer::find($lims_sale_data->customer_id);
+                $lims_customer_data->expense -= $lims_payment_data->amount;
+                $lims_customer_data->save();
+            } elseif ($lims_payment_data->paying_method == 'Points') {
+                $lims_customer_data = Customer::find($lims_sale_data->customer_id);
+                $lims_customer_data->points += $lims_payment_data->used_points;
+                $lims_customer_data->save();
             }
-        } elseif ($lims_payment_data->paying_method == 'Deposit') {
-            $lims_customer_data = Customer::find($lims_sale_data->customer_id);
-            $lims_customer_data->expense -= $lims_payment_data->amount;
-            $lims_customer_data->save();
-        } elseif ($lims_payment_data->paying_method == 'Points') {
-            $lims_customer_data = Customer::find($lims_sale_data->customer_id);
-            $lims_customer_data->points += $lims_payment_data->used_points;
-            $lims_customer_data->save();
-        }
-        $lims_payment_data->delete();
-        return redirect('sales')->with('not_permitted', 'Payment deleted successfully');
+            $lims_payment_data->delete();
+            return redirect()->route('online-sales.index')->with('not_permitted', 'Payment deleted successfully');
+        });
     }
 
     public function todaySale()
@@ -2940,9 +2798,10 @@ class OnlineOrderController extends Controller
 
     public function deleteBySelection(Request $request)
     {
+        abort_unless(Role::findOrFail(Auth::user()->role_id)->permissions->contains('name', 'sales-delete'), 403);
         $sale_id = $request['saleIdArray'];
         foreach ($sale_id as $id) {
-            $lims_sale_data = Sale::find($id);
+            $lims_sale_data = $this->visibleWebsiteOrders()->findOrFail($id);
             if (!$lims_sale_data || $lims_sale_data->sale_status == 1) {
                 continue;
             }
@@ -3121,7 +2980,8 @@ class OnlineOrderController extends Controller
 
     public function destroy($id)
     {
-        $lims_sale_data = Sale::find($id);
+        abort_unless(Role::findOrFail(Auth::user()->role_id)->permissions->contains('name', 'sales-delete'), 403);
+        $lims_sale_data = $this->visibleWebsiteOrders()->findOrFail($id);
         if (!$lims_sale_data) {
             return redirect()->back()->with('not_permitted', 'Sale not found');
         }

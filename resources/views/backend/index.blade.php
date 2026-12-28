@@ -1,4 +1,12 @@
 @extends('backend.layout.main')
+@push('css')
+<style>
+    @media (min-width: 1200px) {
+        .dashboard-summary-cell { flex: 0 0 20%; max-width: 20%; }
+    }
+</style>
+@endpush
+
 @section('content')
 @if(session()->has('not_permitted'))
   <div class="alert alert-danger alert-dismissible text-center"><button type="button" class="close" data-dismiss="alert" aria-label="Close"><span aria-hidden="true">&times;</span></button>{{ session()->get('not_permitted') }}</div>
@@ -80,7 +88,7 @@
             <div class="col-md-12 form-group">
               <div class="row">
                 <!-- Count item widget-->
-                <div class="col-sm-3">
+                <div class="dashboard-summary-cell col-12 col-sm-6">
                   <div class="wrapper count-title">
                     <div class="icon"><i class="dripicons-graph-bar" style="color: #733686"></i></div>
                     <div>
@@ -90,7 +98,7 @@
                   </div>
                 </div>
                 <!-- Count item widget-->
-                <div class="col-sm-3">
+                <div class="dashboard-summary-cell col-12 col-sm-6">
                   <div class="wrapper count-title">
                     <div class="icon"><i class="dripicons-return" style="color: #ff8952"></i></div>
                     <div>
@@ -100,7 +108,7 @@
                   </div>
                 </div>
                 <!-- Count item widget-->
-                <div class="col-sm-3">
+                <div class="dashboard-summary-cell col-12 col-sm-6">
                   <div class="wrapper count-title">
                     <div class="icon"><i class="dripicons-media-loop" style="color: #00c689"></i></div>
                     <div>
@@ -110,12 +118,22 @@
                   </div>
                 </div>
                 <!-- Count item widget-->
-                <div class="col-sm-3">
+                <div class="dashboard-summary-cell col-12 col-sm-6">
                   <div class="wrapper count-title">
                     <div class="icon"><i class="dripicons-trophy" style="color: #297ff9"></i></div>
                     <div>
                         <div class="count-number profit-data">{{number_format((float)$profit,$general_setting->decimal, '.', '')}}</div>
                         <div class="name"><strong style="color: #297ff9">{{__('file.profit')}}</strong></div>
+                    </div>
+                  </div>
+                </div>
+                <div class="dashboard-summary-cell col-12 col-sm-6">
+                  <div class="wrapper count-title">
+                    <div class="icon"><i class="dripicons-cart" style="color: #137d77"></i></div>
+                    <div>
+                        <div class="count-number online-sales-data">{{ number_format($onlineSales['total'], $general_setting->decimal, '.', '') }}</div>
+                        <div class="name"><strong style="color: #137d77">Online Order Sales</strong></div>
+                        <small><span class="online-orders-count">{{ $onlineSales['count'] }}</span> delivered</small>
                     </div>
                   </div>
                 </div>
@@ -602,6 +620,9 @@
         $('.purchase_return-data').hide();
         $('.purchase_return-data').html(parseFloat(data[3]).toFixed({{$general_setting->decimal}}));
         $('.purchase_return-data').show(500);
+
+        $('.online-sales-data').text(Number(data[4].total).toFixed({{ $general_setting->decimal }}));
+        $('.online-orders-count').text(data[4].count);
     }
 </script>
 @endpush

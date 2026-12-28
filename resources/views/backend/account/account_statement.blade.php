@@ -28,7 +28,7 @@
                         $transaction = App\Models\Sale::select('reference_no')->find($data->sale_id);
                     elseif($data->purchase_id)
                         $transaction = App\Models\Purchase::select('reference_no')->find($data->purchase_id);
-                    if(str_contains($data->reference_no, 'spr') || str_contains($data->reference_no, 'prr') || (str_contains($data->reference_no, 'mtr') && $data->to_account_id == $lims_account_data->id) ) {
+                    if(($data->is_steadfast_payout ?? false) || str_contains($data->reference_no, 'spr') || str_contains($data->reference_no, 'prr') || (str_contains($data->reference_no, 'mtr') && $data->to_account_id == $lims_account_data->id) ) {
                         $balance += $data->amount;
                         $credit = $data->amount;
                         $debit = 0;

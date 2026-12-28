@@ -227,9 +227,6 @@
 @push('scripts')
 <script type="text/javascript">
 
-    $("ul#online_orders").siblings('a').attr('aria-expanded','true');
-    $("ul#online_orders").addClass("show");
-    $("ul#online_orders #delivery-list-menu").addClass("active");
 
     var delivery_id = [];
     var user_verified = <?php echo json_encode(env('USER_VERIFIED')) ?>;

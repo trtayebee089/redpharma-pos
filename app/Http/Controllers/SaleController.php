@@ -181,15 +181,6 @@ class SaleController extends Controller
 
     public function saleData(Request $request)
     {
-        $role = Role::find(Auth::user()->role_id);
-        if(Auth::user()->role_id > 2) {
-            if(!$role->hasPermissionTo('sales-index') && !$role->hasPermissionTo('online-orders')) {
-                return [];
-            }
-            if(!$role->hasPermissionTo('sales-index') && $role->hasPermissionTo('online-orders')) {
-                $request->merge(['sale_type' => 'online']);
-            }
-        }
         
         $columns = array(
             1 => 'created_at',
@@ -198,324 +189,68 @@ class SaleController extends Controller
             8 => 'paid_amount',
         );
 
-        $warehouse_id = $request->input('warehouse_id');
-        $sale_status = $request->input('sale_status');
-        $payment_status = $request->input('payment_status');
-        $sale_type = $request->input('sale_type');
-        $payment_method = $request->input('payment_method');
+        $staffSales = Sale::counterSales()->visibleToStaff(Auth::user())
+            ->whereBetween('sales.created_at', [
+                $request->input('starting_date') . ' 00:00:00',
+                $request->input('ending_date') . ' 23:59:59',
+            ]);
+        foreach (['warehouse_id', 'sale_status', 'payment_status', 'sale_type'] as $filter) {
+            if ($request->filled($filter) && $request->input($filter)) {
+                $staffSales->where("sales.$filter", $request->input($filter));
+            }
+        }
+        if ($request->input('payment_method')) {
+            $staffSales->whereHas('payments', fn ($payments) => $payments->where('paying_method', $request->input('payment_method')));
+        }
 
-        // Optimized count query - avoid unnecessary joins
-        $countQuery = Sale::whereDate('sales.created_at', '>=', $request->input('starting_date'))
-                ->whereDate('sales.created_at', '<=', $request->input('ending_date'));
-
-        if(Auth::user()->role_id > 2 && config('staff_access') == 'own')
-            $countQuery = $countQuery->where('user_id', Auth::id());
-        elseif(Auth::user()->role_id > 2 && config('staff_access') == 'warehouse')
-            $countQuery = $countQuery->where('warehouse_id', Auth::user()->warehouse_id);
-        if($sale_status)
-            $countQuery = $countQuery->where('sale_status', $sale_status);
-        if($payment_status)
-            $countQuery = $countQuery->where('payment_status', $payment_status);
-        if($sale_type)
-            $countQuery = $countQuery->where('sale_type', $sale_type);
-        if($payment_method)
-            $countQuery = $countQuery->whereHas('payments', function($q) use ($payment_method) {
-                $q->where('paying_method', $payment_method);
-            });
-        if($warehouse_id)
-            $countQuery = $countQuery->where('warehouse_id', $warehouse_id);
-
-        $totalData = $countQuery->count();
+        $customFields = CustomField::where([['belongs_to', 'sale'], ['is_table', true]])->pluck('name');
+        $field_names = $customFields->map(fn ($name) => str_replace(' ', '_', strtolower($name)))->all();
+        $totalData = $staffSales->count();
         $totalFiltered = $totalData;
+        $query = (clone $staffSales)->select('sales.*')->with([
+            'biller:id,name,company_name,email,phone_number,address,city',
+            'customer:id,name,phone_number,deposit,expense,points,address,city',
+            'warehouse:id,name', 'user:id,name,email', 'products', 'payments:id,sale_id,paying_method',
+        ]);
 
-        if($request->input('length') != -1)
-            $limit = $request->input('length');
-        else
-            $limit = $totalData;
-        $start = $request->input('start');
-        $order = 'sales.'.$columns[$request->input('order.0.column')];
-        $dir = $request->input('order.0.dir');
-        //fetching custom fields data
-        $custom_fields = CustomField::where([
-                        ['belongs_to', 'sale'],
-                        ['is_table', true]
-                    ])->pluck('name');
-        $field_names = [];
-        foreach($custom_fields as $fieldName) {
-            $field_names[] = str_replace(" ", "_", strtolower($fieldName));
-        }
-        if(empty($request->input('search.value'))) {
-            // Optimized query with eager loading to prevent N+1 queries
-            $q = Sale::with([
-                    'biller:id,name,company_name,email,phone_number,address,city',
-                    'customer:id,name,phone_number,deposit,expense,points,address,city',
-                    'warehouse:id,name',
-                    'user:id,name,email',
-                    'products',
-                    'payments:id,sale_id,paying_method',
-                    'coupon:id,code',
-                    'currency:id,code'
-                ])
-                ->whereDate('sales.created_at', '>=' ,$request->input('starting_date'))
-                ->whereDate('sales.created_at', '<=' ,$request->input('ending_date'))
-                ->offset($start)
-                ->limit($limit)
-                ->orderBy($order, $dir);
-            if(Auth::user()->role_id > 2 && config('staff_access') == 'own')
-                $q = $q->where('user_id', Auth::id());
-            elseif(Auth::user()->role_id > 2 && config('staff_access') == 'warehouse')
-                $q = $q->where('warehouse_id', Auth::user()->warehouse_id);
-            if($warehouse_id)
-                $q = $q->where('warehouse_id', $warehouse_id);
-            if($sale_status)
-                $q = $q->where('sale_status', $sale_status);
-            if($payment_status)
-                $q = $q->where('payment_status', $payment_status);
-            if($sale_type)
-                $q = $q->where('sale_type', $sale_type);
-            if($payment_method)
-                $q = $q->whereHas('payments', function($query) use ($payment_method) {
-                    $query->where('paying_method', $payment_method);
+        if (($search = trim((string) $request->input('search.value'))) !== '') {
+            $contains = "%{$search}%";
+            $reference = is_numeric($search) ? "%{$search}" : $contains;
+            $searchDate = strtotime(str_replace('/', '-', $search));
+            $query->leftJoin('customers', 'sales.customer_id', '=', 'customers.id')
+                ->leftJoin('billers', 'sales.biller_id', '=', 'billers.id')
+                ->where(function ($matches) use ($contains, $reference, $searchDate, $field_names) {
+                    $matches->where('sales.reference_no', 'like', $reference)
+                        ->orWhere('customers.name', 'like', $contains)
+                        ->orWhere('customers.phone_number', 'like', $contains)
+                        ->orWhere('billers.name', 'like', $contains)
+                        ->orWhereExists(fn ($items) => $items->selectRaw('1')->from('product_sales')
+                            ->whereColumn('product_sales.sale_id', 'sales.id')->where('imei_number', 'like', $contains));
+                    if ($searchDate !== false) {
+                        $matches->orWhereDate('sales.created_at', date('Y-m-d', $searchDate));
+                    }
+                    foreach ($field_names as $field) {
+                        $matches->orWhere("sales.$field", 'like', $contains);
+                    }
                 });
-            $sales = $q->get();
-            
-            // Eager load product_sales and related data in bulk
-            $saleIds = $sales->pluck('id');
-            if($saleIds->isNotEmpty()) {
-                $productSales = DB::table('product_sales')
-                    ->whereIn('sale_id', $saleIds)
-                    ->select('sale_id', 'product_id', 'qty', 'sale_unit_id')
-                    ->get()
-                    ->groupBy('sale_id');
-                
-                $unitIds = $productSales->flatten()->pluck('sale_unit_id')->unique()->filter();
-                $units = $unitIds->isNotEmpty() ? DB::table('units')
-                    ->whereIn('id', $unitIds)
-                    ->pluck('unit_code', 'id') : collect();
-                
-                // Eager load deliveries
-                $deliveries = DB::table('deliveries')
-                    ->whereIn('sale_id', $saleIds)
-                    ->select('sale_id', 'status')
-                    ->get()
-                    ->keyBy('sale_id');
-                
-                // Eager load returns
-                $returns = DB::table('returns')
-                    ->whereIn('sale_id', $saleIds)
-                    ->select('sale_id', DB::raw('SUM(grand_total) as total_returned'))
-                    ->groupBy('sale_id')
-                    ->get()
-                    ->keyBy('sale_id');
-            } else {
-                $productSales = collect();
-                $units = collect();
-                $deliveries = collect();
-                $returns = collect();
-            }
+            $totalFiltered = $query->count();
         }
-        else
-        {
-            $search = $request->input('search.value');
-            
-            // Check if search is a number (for reference number search)
-            $isNumericSearch = is_numeric($search);
-            
-            // For numeric search, also check if it's a partial reference number
-            $isPartialReference = $isNumericSearch && strlen($search) >= 3;
-            
-            $q = Sale::join('customers', 'sales.customer_id', '=', 'customers.id')
-                ->join('billers', 'sales.biller_id', '=', 'billers.id')
-                ->join('product_sales', 'sales.id', '=', 'product_sales.sale_id')
-                ->offset($start)
-                ->limit($limit)
-                ->orderBy($order,$dir);
-                
-            // If search is numeric and partial reference, prioritize reference number search
-            if($isPartialReference) {
-                $q = $q->where('sales.reference_no', 'LIKE', "%{$search}");
-            } elseif($isNumericSearch) {
-                $q = $q->where('sales.reference_no', 'LIKE', "%{$search}");
-            } else {
-                $q = $q->whereDate('sales.created_at', '=' , date('Y-m-d', strtotime(str_replace('/', '-', $search))));
-            }
-            if(Auth::user()->role_id > 2 && config('staff_access') == 'own') {
-                $q = $q->select('sales.*')
-                        ->with([
-                            'biller:id,name,company_name,email,phone_number,address,city',
-                            'customer:id,name,phone_number,deposit,expense,points,address,city',
-                            'warehouse:id,name',
-                            'user:id,name,email',
-                            'products:id,name',
-                            'payments:id,sale_id,paying_method',
-                            'coupon:id,code',
-                            'currency:id,code'
-                        ])
-                        ->where('sales.user_id', Auth::id());
-                        
-                if($isPartialReference) {
-                    $q = $q->orwhere([
-                        ['sales.reference_no', 'LIKE', "%{$search}"],
-                        ['sales.user_id', Auth::id()]
-                    ]);
-                } elseif($isNumericSearch) {
-                    $q = $q->orwhere([
-                        ['sales.reference_no', 'LIKE', "%{$search}"],
-                        ['sales.user_id', Auth::id()]
-                    ]);
-                } else {
-                    $q = $q->orwhere([
-                        ['sales.reference_no', 'LIKE', "%{$search}%"],
-                        ['sales.user_id', Auth::id()]
-                    ]);
-                }
-                
-                $q = $q->orwhere([
-                            ['customers.name', 'LIKE', "%{$search}%"],
-                            ['sales.user_id', Auth::id()]
-                        ])
-                        ->orwhere([
-                            ['customers.phone_number', 'LIKE', "%{$search}%"],
-                            ['sales.user_id', Auth::id()]
-                        ])
-                        ->orwhere([
-                            ['billers.name', 'LIKE', "%{$search}%"],
-                            ['sales.user_id', Auth::id()]
-                        ])
-                        ->orwhere([
-                            ['product_sales.imei_number', 'LIKE', "%{$search}%"],
-                            ['sales.user_id', Auth::id()]
-                        ]);
-                foreach ($field_names as $key => $field_name) {
-                    $q = $q->orwhere([
-                            ['sales.user_id', Auth::id()],
-                            ['sales.' . $field_name, 'LIKE', "%{$search}%"]
-                        ]);
-                }
-            }
-            elseif(Auth::user()->role_id > 2 && config('staff_access') == 'warehouse') {
-                $q = $q->select('sales.*')
-                        ->with([
-                            'biller:id,name,company_name,email,phone_number,address,city',
-                            'customer:id,name,phone_number,deposit,expense,points,address,city',
-                            'warehouse:id,name',
-                            'user:id,name,email',
-                            'products:id,name',
-                            'payments:id,sale_id,paying_method',
-                            'coupon:id,code',
-                            'currency:id,code'
-                        ])
-                        ->where('sales.user_id', Auth::id());
-                        
-                if($isPartialReference) {
-                    $q = $q->orwhere([
-                        ['sales.reference_no', 'LIKE', "%{$search}"],
-                        ['sales.warehouse_id', Auth::user()->warehouse_id]
-                    ]);
-                } elseif($isNumericSearch) {
-                    $q = $q->orwhere([
-                        ['sales.reference_no', 'LIKE', "%{$search}"],
-                        ['sales.warehouse_id', Auth::user()->warehouse_id]
-                    ]);
-                } else {
-                    $q = $q->orwhere([
-                        ['sales.reference_no', 'LIKE', "%{$search}%"],
-                        ['sales.warehouse_id', Auth::user()->warehouse_id]
-                    ]);
-                }
-                
-                $q = $q->orwhere([
-                            ['customers.name', 'LIKE', "%{$search}%"],
-                            ['sales.warehouse_id', Auth::user()->warehouse_id]
-                        ])
-                        ->orwhere([
-                            ['customers.phone_number', 'LIKE', "%{$search}%"],
-                            ['sales.warehouse_id', Auth::user()->warehouse_id]
-                        ])
-                        ->orwhere([
-                            ['billers.name', 'LIKE', "%{$search}%"],
-                            ['sales.warehouse_id', Auth::user()->warehouse_id]
-                        ])
-                        ->orwhere([
-                            ['product_sales.imei_number', 'LIKE', "%{$search}%"],
-                            ['sales.warehouse_id', Auth::user()->warehouse_id]
-                        ]);
-                foreach ($field_names as $key => $field_name) {
-                    $q = $q->orwhere([
-                            ['sales.user_id', Auth::id()],
-                            ['sales.warehouse_id', Auth::user()->warehouse_id]
-                        ]);
-                }
-            }
-            else {
-                $q = $q->select('sales.*')
-                        ->with([
-                            'biller:id,name,company_name,email,phone_number,address,city',
-                            'customer:id,name,phone_number,deposit,expense,points,address,city',
-                            'warehouse:id,name',
-                            'user:id,name,email',
-                            'products',
-                            'payments:id,sale_id,paying_method',
-                            'coupon:id,code',
-                            'currency:id,code'
-                        ]);
-                        
-                if($isPartialReference) {
-                    $q = $q->orwhere('sales.reference_no', 'LIKE', "%{$search}");
-                } elseif($isNumericSearch) {
-                    $q = $q->orwhere('sales.reference_no', 'LIKE', "%{$search}");
-                } else {
-                    $q = $q->orwhere('sales.reference_no', 'LIKE', "%{$search}%");
-                }
-                
-                $q = $q->orwhere('customers.name', 'LIKE', "%{$search}%")
-                        ->orwhere('customers.phone_number', 'LIKE', "%{$search}%")
-                        ->orwhere('billers.name', 'LIKE', "%{$search}%")
-                        ->orwhere('product_sales.imei_number', 'LIKE', "%{$search}%");
-                foreach ($field_names as $key => $field_name) {
-                    $q = $q->orwhere('sales.' . $field_name, 'LIKE', "%{$search}%");
-                }
-            }
-            if($sale_type)
-                $q = $q->where('sales.sale_type', $sale_type);
-            $sales = $q->groupBy('sales.id')->get();
-            $totalFiltered = $q->groupBy('sales.id')->count();
-            
-            // Eager load product_sales and related data in bulk for search results
-            $saleIds = $sales->pluck('id');
-            if($saleIds->isNotEmpty()) {
-                $productSales = DB::table('product_sales')
-                    ->whereIn('sale_id', $saleIds)
-                    ->select('sale_id', 'product_id', 'qty', 'sale_unit_id')
-                    ->get()
-                    ->groupBy('sale_id');
-                
-                $unitIds = $productSales->flatten()->pluck('sale_unit_id')->unique()->filter();
-                $units = $unitIds->isNotEmpty() ? DB::table('units')
-                    ->whereIn('id', $unitIds)
-                    ->pluck('unit_code', 'id') : collect();
-                
-                // Eager load deliveries
-                $deliveries = DB::table('deliveries')
-                    ->whereIn('sale_id', $saleIds)
-                    ->select('sale_id', 'status')
-                    ->get()
-                    ->keyBy('sale_id');
-                
-                // Eager load returns
-                $returns = DB::table('returns')
-                    ->whereIn('sale_id', $saleIds)
-                    ->select('sale_id', DB::raw('SUM(grand_total) as total_returned'))
-                    ->groupBy('sale_id')
-                    ->get()
-                    ->keyBy('sale_id');
-            } else {
-                $productSales = collect();
-                $units = collect();
-                $deliveries = collect();
-                $returns = collect();
-            }
-        }
+
+        $order = $columns[$request->input('order.0.column')] ?? 'created_at';
+        $direction = $request->input('order.0.dir') === 'asc' ? 'asc' : 'desc';
+        $limit = (int) $request->input('length', 10);
+        $sales = $query->offset((int) $request->input('start', 0))
+            ->limit($limit < 0 ? $totalFiltered : $limit)
+            ->orderBy("sales.$order", $direction)->get();
+        $saleIds = $sales->pluck('id');
+        $productSales = DB::table('product_sales')->whereIn('sale_id', $saleIds)
+            ->select('sale_id', 'product_id', 'qty', 'sale_unit_id')->get()->groupBy('sale_id');
+        $unitIds = $productSales->flatten()->pluck('sale_unit_id')->unique()->filter();
+        $units = DB::table('units')->whereIn('id', $unitIds)->pluck('unit_code', 'id');
+        $deliveries = DB::table('deliveries')->whereIn('sale_id', $saleIds)
+            ->select('sale_id', 'status')->get()->keyBy('sale_id');
+        $returns = DB::table('returns')->whereIn('sale_id', $saleIds)
+            ->selectRaw('sale_id, SUM(grand_total) AS total_returned')->groupBy('sale_id')->get()->keyBy('sale_id');
         $data = array();
         if(!empty($sales))
         {
@@ -591,8 +326,10 @@ class SaleController extends Controller
                     $nestedData['payment_status'] = '<div class="badge badge-danger">'.trans('file.Due').'</div>';
                 elseif($sale->payment_status == 3)
                     $nestedData['payment_status'] = '<div class="badge badge-warning">'.trans('file.Partial').'</div>';
-                else
+                elseif($sale->payment_status == 4)
                     $nestedData['payment_status'] = '<div class="badge badge-success">'.trans('file.Paid').'</div>';
+                else
+                    $nestedData['payment_status'] = '<div class="badge badge-secondary">Unpaid</div>';
                 
                 // Use pre-loaded delivery data
                 $delivery_data = isset($deliveries[$sale->id]) ? $deliveries[$sale->id] : null;
@@ -736,7 +473,7 @@ class SaleController extends Controller
             "recordsFiltered" => intval($totalFiltered),
             "data"            => $data
         );
-        echo json_encode($json_data);
+        return response()->json($json_data);
     }
     
     public function saleData1(Request $request)
@@ -752,7 +489,7 @@ class SaleController extends Controller
     $orderColumn = $columns[$request->input('order.0.column')];
     $orderDir = $request->input('order.0.dir');
 
-    $baseQuery = Sale::query()
+    $baseQuery = Sale::counterSales()
         ->with(['customer', 'biller', 'warehouse', 'user'])
         ->leftJoin('payments', 'sales.id', '=', 'payments.sale_id')
         ->whereBetween('sales.created_at', [
@@ -898,7 +635,7 @@ class SaleController extends Controller
             }
 
             // Build optimized query with filters - select only needed columns
-            $query = Sale::select([
+            $query = Sale::counterSales()->select([
                 'id', 'reference_no', 'created_at', 'biller_id', 'customer_id',
                 'grand_total', 'paid_amount', 'payment_status', 'sale_status',
                 'order_discount', 'order_discount_type', 'order_discount_value'
@@ -1058,8 +795,8 @@ class SaleController extends Controller
                     $sheet->setCellValue("T{$startRow}", number_format(($sale->grand_total ?? 0) - $totalCost, config('decimal')));
 
                     $paymentStatuses = [1 => 'Pending', 2 => 'Due', 3 => 'Partial', 4 => 'Paid'];
-                    $paymentStatus = isset($sale->payment_status) ? $sale->payment_status : 4;
-                    $sheet->setCellValue("U{$startRow}", $paymentStatuses[$paymentStatus] ?? 'Paid');
+                    $paymentStatus = $sale->payment_status ?? 0;
+                    $sheet->setCellValue("U{$startRow}", $paymentStatuses[$paymentStatus] ?? 'Unpaid');
                 }
             });
             
@@ -1231,7 +968,7 @@ class SaleController extends Controller
                     $data['payment_status'] = 4;
 
                 if($data['draft']) {
-                    $lims_sale_data = Sale::find($data['sale_id']);
+                    $lims_sale_data = Sale::counterSales()->findOrFail($data['sale_id']);
                     $lims_product_sale_data = Product_Sale::where('sale_id', $data['sale_id'])->get();
                     foreach ($lims_product_sale_data as $product_sale_data) {
                         $product_sale_data->delete();
@@ -2589,7 +2326,7 @@ class SaleController extends Controller
 
     public function convertDraftToSale($id)
     {
-        $sale = Sale::find($id);
+        $sale = Sale::counterSales()->find($id);
         if($sale && $sale->sale_status == 3) {
             \Log::info('Manual conversion - Before: Sale ID: ' . $id . ', Status: ' . $sale->sale_status);
             
@@ -2618,7 +2355,7 @@ class SaleController extends Controller
 
     public function testDraftConversion($id)
     {
-        $sale = Sale::find($id);
+        $sale = Sale::counterSales()->find($id);
         if($sale) {
             \Log::info('Test - Before conversion: Sale ID: ' . $id . ', Status: ' . $sale->sale_status);
             
@@ -3340,7 +3077,7 @@ class SaleController extends Controller
             $lims_warehouse_list = Warehouse::where('is_active', true)->get();
             $lims_biller_list = Biller::where('is_active', true)->get();
             $lims_tax_list = Tax::where('is_active', true)->get();
-            $lims_sale_data = Sale::find($id);
+            $lims_sale_data = Sale::counterSales()->findOrFail($id);
             $lims_product_sale_data = Product_Sale::where('sale_id', $id)->get();
             $lims_custom_product_sale_data = CustomProductSale::where('sale_id', $id)->get();
            
@@ -3364,7 +3101,7 @@ class SaleController extends Controller
         $data = $request->except('document');
         //return dd($data);
         $document = $request->document;
-        $lims_sale_data = Sale::find($id);
+        $lims_sale_data = Sale::counterSales()->findOrFail($id);
         
         if(!$lims_sale_data) {
             \Log::error('Sale not found for ID: ' . $id);
@@ -3981,6 +3718,10 @@ class SaleController extends Controller
             $currency_code = $sale_currency->code;
         }
         $paying_methods = Payment::where('sale_id', $id)->pluck('paying_method')->toArray();
+        $isWebsiteOrder = in_array($lims_sale_data->sale_type, Sale::WEBSITE_TYPES, true);
+        if ($isWebsiteOrder && $lims_sale_data->courierReceipt) {
+            $paying_methods[] = 'Courier COD';
+        }
         $paid_by_info = '';
         foreach ($paying_methods as $key => $paying_method) {
             if($key)
@@ -4013,7 +3754,11 @@ class SaleController extends Controller
                     ])
                     ->selectRaw('SUM(grand_total) as grand_total,SUM(paid_amount) as paid_amount')
                     ->first();
-        $totalDue = $saleData->grand_total - $returned_amount - $saleData->paid_amount;
+        if ($isWebsiteOrder) {
+            $lims_sale_data->setRelation('payments', $lims_payment_data);
+            $lims_sale_data->paid_amount = $lims_sale_data->onlineCollectedAmount();
+        }
+        $totalDue = $saleData->grand_total - $returned_amount - $lims_sale_data->paid_amount;
 
         if($lims_pos_setting_data->invoice_option == 'A4') {
             return view('backend.sale.a4_invoice', compact('lims_sale_data', 'currency_code', 'lims_product_sale_data', 'lims_custom_product_sale_data', 'lims_biller_data', 'lims_warehouse_data', 'lims_customer_data', 'lims_payment_data', 'numberInWords', 'paid_by_info', 'sale_custom_fields', 'customer_custom_fields', 'product_custom_fields', 'qrText', 'totalDue'));
@@ -4035,7 +3780,7 @@ class SaleController extends Controller
         if(!$data['amount'])
             $data['amount'] = 0.00;
 
-        $lims_sale_data = Sale::find($data['sale_id']);
+        $lims_sale_data = Sale::counterSales()->findOrFail($data['sale_id']);
         $lims_customer_data = Customer::find($lims_sale_data->customer_id);
         $lims_sale_data->paid_amount += $data['amount'];
         $balance = $lims_sale_data->grand_total - $lims_sale_data->paid_amount;
@@ -4259,7 +4004,7 @@ class SaleController extends Controller
         $data = $request->all();
         //return $data;
         $lims_payment_data = Payment::find($data['payment_id']);
-        $lims_sale_data = Sale::find($lims_payment_data->sale_id);
+        $lims_sale_data = Sale::counterSales()->findOrFail($lims_payment_data->sale_id);
         $lims_customer_data = Customer::find($lims_sale_data->customer_id);
         //updating sale table
         $amount_dif = $lims_payment_data->amount - $data['edit_amount'];
@@ -4457,7 +4202,7 @@ class SaleController extends Controller
     public function deletePayment(Request $request)
     {
         $lims_payment_data = Payment::find($request['id']);
-        $lims_sale_data = Sale::where('id', $lims_payment_data->sale_id)->first();
+        $lims_sale_data = Sale::counterSales()->findOrFail($lims_payment_data->sale_id);
         $lims_sale_data->paid_amount -= $lims_payment_data->amount;
         $balance = $lims_sale_data->grand_total - $lims_sale_data->paid_amount;
         if($balance > 0 || $balance < 0)
@@ -4613,7 +4358,7 @@ class SaleController extends Controller
     {
         $sale_id = $request['saleIdArray'];
         foreach ($sale_id as $id) {
-            $lims_sale_data = Sale::find($id);
+            $lims_sale_data = Sale::counterSales()->findOrFail($id);
             $return_ids = Returns::where('sale_id', $id)->pluck('id')->toArray();
             if(count($return_ids)) {
                 ProductReturn::whereIn('return_id', $return_ids)->delete();
@@ -4757,7 +4502,7 @@ class SaleController extends Controller
     public function destroy($id)
     {
         $url = url()->previous();
-        $lims_sale_data = Sale::find($id);
+        $lims_sale_data = Sale::counterSales()->findOrFail($id);
         $return_ids = Returns::where('sale_id', $id)->pluck('id')->toArray();
         if(count($return_ids)) {
             ProductReturn::whereIn('return_id', $return_ids)->delete();

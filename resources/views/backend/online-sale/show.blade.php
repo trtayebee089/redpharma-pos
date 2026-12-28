@@ -294,7 +294,7 @@
 
 @section('content')
     @php
-        $currentStatus = $sale->sale_status == 4 ? 'returned' : ($sale?->tracking?->current_status ?? 'pending');
+        $currentStatus = $sale->tracking?->current_status ?? ($sale->tracking ? 'pending' : 'untracked');
         $statusClassMap = [
             'pending' => 'warning',
             'processing' => 'info',
@@ -308,35 +308,23 @@
         ];
         $badgeColor = $statusClassMap[$currentStatus] ?? 'secondary';
         $statusText = ucwords(str_replace('_', ' ', $currentStatus));
-        if ($currentStatus == 'delivered') {
-            $statusText = 'Delivered - Paid';
-        }
 
-        $paymentStatus = [
-            0 => 'Pending',
-            1 => 'Paid',
-            2 => 'Partial',
-            3 => 'Due',
-            4 => 'Paid',
-        ];
-        $paymentColors = [
-            0 => 'warning',
-            1 => 'success',
-            2 => 'info',
-            3 => 'danger',
-            4 => 'success',
-        ];
-        $paymentBadge = $paymentColors[$sale->payment_status] ?? 'secondary';
-        $paymentLabel = $paymentStatus[$sale->payment_status] ?? 'Unknown';
-        $display_total = $sale->grand_total > 0
-            ? $sale->grand_total
-            : ($sale->total_price + $sale->shipping_cost + $sale->total_tax - $sale->order_discount);
-        $dueAmount = $display_total - $sale->paid_amount;
+        $paymentLabel = $sale->onlinePaymentLabel();
+        $paymentBadge = match ($paymentLabel) {
+            'Paid' => 'success',
+            'Partial' => 'info',
+            default => 'warning',
+        };
+        $display_total = (float) $sale->grand_total;
+        $dueAmount = max(0, $display_total - $sale->onlineCollectedAmount());
         $histories = ($sale?->tracking?->histories ?? collect())->sortByDesc('created_at')->values();
     @endphp
 
     <section class="content order-show-page" style="margin-top:5px;">
         <div class="container-fluid">
+            @if($errors->any())
+                <div class="alert alert-danger" role="alert">{{ $errors->first() }}</div>
+            @endif
             <div class="order-page-header">
                 <div>
                     <h1 class="order-page-title">Online Order Details</h1>
@@ -446,8 +434,14 @@
                             </div>
                             <div class="summary-row">
                                 <div class="summary-label">Paid</div>
-                                <div class="summary-value">{{ number_format($sale->paid_amount, 2) }}</div>
+                                <div class="summary-value">{{ number_format($sale->onlineCollectedAmount(), 2) }}</div>
                             </div>
+                            @if($sale->courierReceipt)
+                                <div class="summary-row">
+                                    <div class="summary-label">Confirmed COD</div>
+                                    <div class="summary-value">{{ number_format($sale->courierReceipt->amount, 2) }}</div>
+                                </div>
+                            @endif
                             <div class="summary-row">
                                 <div class="summary-label">Due</div>
                                 <div class="summary-value">{{ number_format($dueAmount, 2) }}</div>
@@ -460,9 +454,9 @@
                     <div class="card order-card summary-card">
                         <div class="card-header d-flex align-items-center justify-content-between">
                             <h5 class="mb-0">Delivery Information</h5>
-                            @if (!$sale?->tracking?->rider)
+                            @if ($sale->tracking && in_array($currentStatus, ['pending', 'assigned', 'processing'], true))
                                 <button class="btn btn-sm btn-outline-primary" data-toggle="modal" data-target="#assignRiderModal">
-                                    Assign Rider
+                                    {{ $sale->tracking->rider ? 'Change rider' : 'Assign rider' }}
                                 </button>
                             @endif
                         </div>
@@ -499,7 +493,7 @@
                     <div class="section-heading">
                         <div>
                             <h5 class="mb-1">Status Update</h5>
-                            <p class="text-muted mb-0">Update the order tracking status. Inventory rules remain handled by the backend.</p>
+                            <p class="text-muted mb-0">Set the shipment status and confirm courier collections.</p>
                         </div>
                     </div>
 
@@ -510,18 +504,50 @@
                         </div>
 
                         <div class="status-update-control">
-                            <label for="order_status" class="text-muted small mb-1 font-weight-bold text-info">Change Tracking Status</label>
-                            <select name="order_status" id="order_status" class="form-control" data-orderid="{{ $sale->id }}">
-                                <option @if ($sale?->tracking?->current_status == 'pending') selected @endif value="pending">Pending</option>
-                                <option @if ($sale?->tracking?->current_status == 'processing') selected @endif value="processing">Processing</option>
-                                <option @if ($sale?->tracking?->current_status == 'in_transit') selected @endif value="in_transit">In Transit</option>
-                                <option @if ($sale?->tracking?->current_status == 'delivered') selected @endif value="delivered">Delivered</option>
-                                <option @if ($sale?->tracking?->current_status == 'returned' || $sale->sale_status == 4) selected @endif value="returned">Returned</option>
-                            </select>
+                            @if($sale->tracking)
+                                @php
+                                    $transitions = \App\Services\OnlineOrderFlow::allowedStatuses($currentStatus);
+                                @endphp
+                                <form id="online-status-form" method="POST" action="{{ route('admin.online-sale.update-status') }}">
+                                    @csrf
+                                    <input type="hidden" name="order_id" value="{{ $sale->id }}">
+                                    <div class="form-group">
+                                        <label for="order_status" class="small mb-1 font-weight-bold text-info">Change Tracking Status</label>
+                                        <select name="status" id="order_status" class="form-control">
+                                            @foreach($transitions as $status)
+                                                <option value="{{ $status }}" @selected($currentStatus === $status)>{{ ucfirst(str_replace('_', ' ', $status)) }}</option>
+                                            @endforeach
+                                        </select>
+                                    </div>
+                                    @if($sale->needsDispatchStockReview())
+                                        <div class="form-group" id="dispatch-stock-field" hidden>
+                                            <label for="dispatch-stock-option">Verify stock for this older order</label>
+                                            <select class="form-control" id="dispatch-stock-option" name="stock_handling" disabled>
+                                                <option value="">Choose after checking inventory</option>
+                                                <option value="deduct">Deduct stock now</option>
+                                                <option value="already_deducted">Stock was already deducted</option>
+                                            </select>
+                                        </div>
+                                    @endif
+                                    @if(!$sale->courierReceipt)
+                                        <div class="form-group" id="online-cod-field" hidden>
+                                            <label for="online-cod-amount">Confirmed COD collected (optional)</label>
+                                            <input class="form-control" type="number" name="cod_amount" id="online-cod-amount" min="0.01" step="0.01" disabled>
+                                            <small class="form-text text-muted">Enter the amount confirmed by the courier. A bank payout is recorded separately.</small>
+                                        </div>
+                                    @endif
+                                    <p class="text-danger" id="online-status-error" role="alert" hidden></p>
+                                    <button type="submit" class="btn btn-primary">Update order</button>
+                                </form>
+                            @endif
                         </div>
                     </div>
                 </div>
             </div>
+
+            @if($currentStatus === 'returned' && ($sale->stock_deducted_at || $histories->contains(fn ($event) => in_array($event->status, ['in_transit', 'delivered'], true))))
+                <a class="btn btn-outline-secondary mb-3" href="{{ url('return-sale/create') . '?' . http_build_query(['reference_no' => $sale->reference_no]) }}">Process received items in Sales Returns</a>
+            @endif
 
             <div class="card order-card">
                 <div class="card-header">
@@ -672,58 +698,43 @@
 @endsection
 
 @push('scripts')
-    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
-    <script>
-        $(document).ready(function() {
-            $('#order_status').on('change', function(event) {
-                event.preventDefault();
+<script>
+    $(function () {
+        const form = $('#online-status-form');
+        const status = $('#order_status');
+        const codField = $('#online-cod-field');
+        const dispatch = $('#dispatch-stock-field');
+        const errorMessage = $('#online-status-error');
 
-                const orderId = $(this).data('orderid');
-                const newStatus = $(this).val();
+        function showStatusFields() {
+            const delivered = status.val() === 'delivered';
+            codField.prop('hidden', !delivered).find('input').prop('disabled', !delivered);
+            const inTransit = status.val() === 'in_transit';
+            dispatch.prop('hidden', !inTransit).find('select').prop('disabled', !inTransit).prop('required', inTransit);
+        }
 
-                $.ajax({
-                    url: '{{ route('admin.online-sale.update-status') }}',
-                    type: 'POST',
-                    data: {
-                        _token: '{{ csrf_token() }}',
-                        order_id: orderId,
-                        status: newStatus,
-                    },
-                    success: function(response) {
-                        if (response.success) {
-                            Swal.fire({
-                                icon: 'success',
-                                title: 'Success',
-                                text: response.message,
-                                timer: 1800,
-                                showConfirmButton: false,
-                                toast: true,
-                                position: 'top-end',
-                                willClose: () => {
-                                    window.location.reload();
-                                }
-                            })
-                        } else {
-                            Swal.fire({
-                                icon: 'error',
-                                title: 'Failed',
-                                text: response.message,
-                                toast: true,
-                                position: 'top-end'
-                            });
-                        }
-                    },
-                    error: function(xhr) {
-                        Swal.fire({
-                            icon: 'error',
-                            title: 'Error',
-                            text: 'Something went wrong while updating status.',
-                            toast: true,
-                            position: 'top-end'
-                        });
-                    }
-                });
+        status.on('change', showStatusFields);
+        showStatusFields();
+        form.on('submit', function (event) {
+            event.preventDefault();
+            const submit = form.find('button[type="submit"]');
+            errorMessage.prop('hidden', true);
+            submit.prop('disabled', true);
+            $.ajax({
+                url: this.action,
+                method: 'POST',
+                data: form.serialize(),
+                dataType: 'json'
+            }).done(function () {
+                window.location.reload();
+            }).fail(function (xhr) {
+                const response = xhr.responseJSON || {};
+                const errors = Object.values(response.errors || {});
+                errorMessage.text(errors.length ? errors[0][0] : (response.message || 'The order update failed.'))
+                    .prop('hidden', false);
+                submit.prop('disabled', false);
             });
         });
-    </script>
+    });
+</script>
 @endpush

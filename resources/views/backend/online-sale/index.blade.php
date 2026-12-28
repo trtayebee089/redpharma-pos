@@ -73,7 +73,7 @@
 
                     <div class="col-md-2 mt-3">
                         <div class="form-group">
-                            <button data-href="{{url('online-sales/export-all')}}" id="btn-download-filter-data" class="btn btn-secondary w-100"><i class="dripicons-copy"></i> Download Excel</button>
+                            <button data-href="{{ route('online-sales.export') }}" id="btn-download-filter-data" class="btn btn-secondary w-100"><i class="dripicons-copy"></i> Download Excel</button>
                         </div>
                     </div>
 
@@ -100,7 +100,11 @@
                     <th width="8%">{{__('file.grand total')}}</th>
                     <th width="8%">{{__('file.Paid')}}</th>
                     <th width="8%">{{__('file.Due')}}</th>
-                    <th width="6%">Status</th>
+                    <th width="6%">Delivery Status</th>
+                    <th width="7%">Payment Status</th>
+                    @foreach($field_name as $field)
+                        <th>{{ ucwords(str_replace('_', ' ', $field)) }}</th>
+                    @endforeach
                     <th width="5%" class="not-exported">
                         {{ __('file.action') }}
                     </th>
@@ -108,17 +112,13 @@
             </thead>
             
             <tfoot class="tfoot active">
-                <th></th>
-                <th>{{trans('file.Total')}}</th>
-                <th></th>
-                <th></th>
-                <th></th>
-                <th></th>
-                <th></th>
-                <th></th>
-                <th></th>
-                <th></th>
-                <th></th>
+                <tr>
+                    <th></th>
+                    <th>{{ trans('file.Total') }}</th>
+                    @for($column = 0; $column < 10 + count($field_name); $column++)
+                        <th></th>
+                    @endfor
+                </tr>
             </tfoot>
         </table>
     </div>
@@ -182,7 +182,7 @@
                 <button type="button" data-dismiss="modal" aria-label="Close" class="close"><span aria-hidden="true"><i class="dripicons-cross"></i></span></button>
             </div>
             <div class="modal-body">
-                {!! Form::open(['route' => 'sale.add-payment', 'method' => 'post', 'files' => true, 'class' => 'payment-form' ]) !!}
+                {!! Form::open(['route' => 'online-sale.add-payment', 'method' => 'post', 'files' => true, 'class' => 'payment-form' ]) !!}
                     <div class="row">
                         <input type="hidden" name="balance">
                         <div class="col-md-6">
@@ -285,9 +285,6 @@
 @push('scripts')
 <script type="text/javascript">
 
-    $("ul#online_sale").siblings('a').attr('aria-expanded','true');
-    $("ul#online_sale").addClass("show");
-    $("ul#online_sale #online-sale-list-menu").addClass("active");
     
     $('#btn-download-filter-data').on('click', function(event){
         event.preventDefault();
@@ -332,7 +329,8 @@
         {"data": "grand_total", "render": function(data) { return parseFloat(data).toFixed(2); }},
         {"data": "paid_amount", "render": function(data) { return parseFloat(data).toFixed(2); }}, 
         {"data": "due", "render": function(data) { return parseFloat(data).toFixed(2); }},
-        {"data": "status"},
+        {"data": "status", "orderable": false},
+        {"data": "payment_status", "orderable": false},
     ];
 
     var field_name = <?php echo json_encode($field_name) ?>;
@@ -368,6 +366,7 @@
     var payment_note = [];
     var account = [];
     var deposit;
+    var customerPoints;
     var without_stock = <?php echo json_encode($general_setting->without_stock) ?>;
 
     $.ajaxSetup({
@@ -497,22 +496,21 @@
         $(".card-element").hide();
         $('select[name="paid_by_id"]').val(1);
         $('.selectpicker').selectpicker('refresh');
-        rowindex = $(this).closest('tr').index();
-        deposit = $('table.sale-list tbody tr:nth-child(' + (rowindex + 1) + ')').find('.deposit').val();
-        var sale_id = $(this).data('id').toString();
-        var balance = $('table.sale-list tbody tr:nth-child(' + (rowindex + 1) + ')').find('td:nth-child(14)').text();
-        balance = parseFloat(balance.replace(/,/g, ''));
-        $('input[name="paying_amount"]').val(balance);
-        $('#add-payment input[name="balance"]').val(balance);
-        $('input[name="amount"]').val(balance);
-        $('input[name="sale_id"]').val(sale_id);
+        const order = $('.sale-list').DataTable().row($(this).closest('tr')).data();
+        const balance = Number(String(order.due).replace(/,/g, ''));
+        deposit = order.deposit;
+        customerPoints = order.points;
+        const form = $('#add-payment');
+        form.find('input[name="paying_amount"], input[name="balance"], input[name="amount"]').val(balance);
+        form.find('input[name="sale_id"]').val(order.key);
     });
 
     $(document).on("click", "table.sale-list tbody .get-payment", function(event) {
-        rowindex = $(this).closest('tr').index();
-        deposit = $('table.sale-list tbody tr:nth-child(' + (rowindex + 1) + ')').find('.deposit').val();
-        var id = $(this).data('id').toString();
-        $.get('online-sales/getpayment/' + id, function(data) {
+        const order = $('.sale-list').DataTable().row($(this).closest('tr')).data();
+        deposit = order.deposit;
+        customerPoints = order.points;
+        const id = $(this).data('id').toString();
+        $.get(@json(url('online-sales/getpayment')) + '/' + encodeURIComponent(id), function(data) {
             $(".payment-list tbody").remove();
             var newBody = $("<tbody>");
             payment_date  = data[0];
@@ -539,10 +537,10 @@
                 cols += '<td>' + paid_amount[index] + '</td>';
                 cols += '<td>' + paying_method[index] + '</td>';
                 cols += '<td><div class="btn-group"><button type="button" class="btn btn-default dropdown-toggle" data-toggle="dropdown" aria-haspopup="true" aria-expanded="false">{{trans("file.action")}}<span class="caret"></span><span class="sr-only">Toggle Dropdown</span></button><ul class="dropdown-menu edit-options dropdown-menu-right dropdown-default" user="menu">';
-                if(paying_method[index] != 'Paypal' && all_permission.indexOf("sale-payment-edit") != -1)
+                if(!data[13] && paying_method[index] != 'Paypal' && all_permission.indexOf("sale-payment-edit") != -1)
                     cols += '<li><button type="button" class="btn btn-link edit-btn" data-id="' + payment_id[index] +'" data-clicked=false data-toggle="modal" data-target="#edit-payment"><i class="dripicons-document-edit"></i> {{trans("file.edit")}}</button></li> ';
-                if(all_permission.indexOf("sale-payment-delete") != -1)
-                    cols += '{{ Form::open(['route' => 'sale.delete-payment', 'method' => 'post'] ) }}<li><input type="hidden" name="id" value="' + payment_id[index] + '" /> <button type="submit" class="btn btn-link" onclick="return confirmPaymentDelete()"><i class="dripicons-trash"></i> {{trans("file.delete")}}</button></li>{{ Form::close() }}';
+                if(!data[13] && all_permission.indexOf("sale-payment-delete") != -1)
+                    cols += '{{ Form::open(['route' => 'online-sale.delete-payment', 'method' => 'post'] ) }}<li><input type="hidden" name="id" value="' + payment_id[index] + '" /> <button type="submit" class="btn btn-link" onclick="return confirmPaymentDelete()"><i class="dripicons-trash"></i> {{trans("file.delete")}}</button></li>{{ Form::close() }}';
                 cols += '</ul></div></td>';
                 newRow.append(cols);
                 newBody.append(newRow);
@@ -777,7 +775,7 @@
     });
 
     function pointCalculation(amount) {
-        availablePoints = $('table.sale-list tbody tr:nth-child(' + (rowindex + 1) + ')').find('.points').val();
+        availablePoints = customerPoints;
         required_point = Math.ceil(amount / reward_point_setting['per_point_amount']);
         if(required_point > availablePoints) {
           alert('Customer does not have sufficient points. Available points: '+availablePoints+'. Required points: '+required_point);

@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use Illuminate\Http\Request;
 use Illuminate\Database\Eloquent\Collection;
 use App\Models\Account;
+use App\Models\OnlineOrderPayout;
 use App\Models\Payment;
 use App\Models\Returns;
 use App\Models\ReturnPurchase;
@@ -117,7 +118,8 @@ class AccountsController extends Controller
                 $sent_money_via_transfer = MoneyTransfer::where('from_account_id', $account->id)->sum('amount');
                 $recieved_money_via_transfer = MoneyTransfer::where('to_account_id', $account->id)->sum('amount');
 
-                $credit[] = $payment_recieved + $return_purchase + $recieved_money_via_transfer + $account->initial_balance;
+                $steadfast_received = OnlineOrderPayout::where('account_id', $account->id)->sum('received_amount');
+                $credit[] = $payment_recieved + $steadfast_received + $return_purchase + $recieved_money_via_transfer + $account->initial_balance;
                 $debit[] = $payment_sent + $returns + $expenses + $payrolls + $sent_money_via_transfer;
 
                 /*$credit[] = $payment_recieved + $return_purchase + $account->initial_balance;
@@ -135,8 +137,10 @@ class AccountsController extends Controller
 
         $lims_account_data = Account::find($data['account_id']);
         $credit_list = new Collection;
+        $steadfast_credits = new Collection;
         $debit_list = new Collection;
         $expense_list = new Collection;
+        $income_list = new Collection;
         $return_list = new Collection;
         $purchase_return_list = new Collection;
         $payroll_list = new Collection;
@@ -151,16 +155,27 @@ class AccountsController extends Controller
                             ->select('payment_reference as reference_no', 'sale_id', 'amount', 'created_at')
                             ->get();
 
+            $steadfast_credits = OnlineOrderPayout::where('account_id', $data['account_id'])
+                ->whereBetween('paid_on', [$data['start_date'], $data['end_date']])->get()
+                ->map(fn (OnlineOrderPayout $payout) => (object) [
+                    'reference_no' => $payout->statement_reference,
+                    'sale_id' => null,
+                    'purchase_id' => null,
+                    'to_account_id' => null,
+                    'amount' => $payout->received_amount,
+                    'created_at' => $payout->paid_on,
+                    'is_steadfast_payout' => true,
+                ]);
+
             $recieved_money_transfer_list = MoneyTransfer::where('to_account_id', $data['account_id'])
                                             ->whereDate('created_at', '>=' , $data['start_date'])
                                             ->whereDate('created_at', '<=' , $data['end_date'])
                                             ->select('reference_no', 'to_account_id', 'amount', 'created_at')
                                             ->get();
             $purchase_return_list = ReturnPurchase::where('account_id', $data['account_id'])
-                                    ->where('payment_status', 2)
                                     ->whereDate('created_at', '>=' , $data['start_date'])
                                     ->whereDate('created_at', '<=' , $data['end_date'])
-                                    ->select('reference_no', 'paid_amount as amount', 'created_at')
+                                    ->select('reference_no', 'grand_total as amount', 'created_at')
                                     ->get();
         }
         if($data['type'] == '0' || $data['type'] == '1') {
@@ -197,7 +212,7 @@ class AccountsController extends Controller
                                         ->get();
         }
         $all_transaction_list = new Collection;
-        $all_transaction_list = $credit_list->concat($recieved_money_transfer_list)
+        $all_transaction_list = $credit_list->concat($steadfast_credits)->concat($recieved_money_transfer_list)
                                 ->concat($debit_list)
                                 ->concat($expense_list)
                                 ->concat($income_list)
