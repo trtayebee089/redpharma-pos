@@ -7,7 +7,12 @@
                     <h3>Order Report</h3>
                     <p>Generate a forecast when needed. Review quantities and save a draft whenever it is ready.</p>
                 </div>
-                <div class="report-filter-actions">
+                <div class="report-filter-actions report-forecast-actions">
+                    <div class="report-forecast-days">
+                        <label for="forecast-days">Forecast days</label>
+                        <input id="forecast-days" class="form-control" type="number" min="1" max="366" step="1" inputmode="numeric" aria-describedby="forecast-days-hint">
+                        <small id="forecast-days-hint">Blank uses the date range.</small>
+                    </div>
                     <button class="btn btn-outline-primary" id="generate-forecast" type="button">Generate Forecast</button>
                     <button class="btn btn-primary" id="submitOrderTable" type="button">Save Draft Order</button>
                 </div>
@@ -134,6 +139,16 @@
         height: 38px;
         white-space: nowrap;
     }
+    .report-forecast-actions { align-items: flex-start; }
+    .report-forecast-days {
+        display: grid;
+        grid-template-columns: auto 5rem;
+        align-items: center;
+        gap: 2px 8px;
+    }
+    .report-forecast-days label { margin: 0; font-size: 12px; font-weight: 600; }
+    .report-forecast-days input { height: 38px; }
+    .report-forecast-days small { grid-column: 1 / -1; font-size: 11px; }
     #ai-generate-order i { margin-right: 6px; }
     #ai-order-status {
         margin: 12px 0 0;
@@ -356,11 +371,21 @@
 
     $('#product-report-table').tooltip({selector: '.forecast-info', container: 'body', trigger: 'hover focus'});
 
+    function selectedRangeDays() {
+        return (Date.parse(reportFilters.end_date) - Date.parse(reportFilters.start_date)) / 86400000 + 1;
+    }
+
+    function requestedForecastDays() {
+        var input = document.getElementById('forecast-days');
+        if (!input.validity.valid) return NaN;
+        return input.value === '' ? selectedRangeDays() : input.valueAsNumber;
+    }
+
     function showForecastPeriod() {
-        var start = Date.parse(reportFilters.start_date);
-        var end = Date.parse(reportFilters.end_date);
-        var days = (end - start) / 86400000 + 1;
-        $('#forecast-period').text(Number.isInteger(days) && days > 0
+        var defaultDays = selectedRangeDays();
+        $('#forecast-days').attr('placeholder', Number.isInteger(defaultDays) && defaultDays > 0 ? defaultDays : '');
+        var days = requestedForecastDays();
+        $('#forecast-period').text(Number.isInteger(days) && days > 0 && days <= 366
             ? ' (' + days + (days === 1 ? ' day)' : ' days)')
             : '');
     }
@@ -501,11 +526,31 @@
                 } else {
                     forecastState($cell, 'unavailable');
                 }
+            } else if (productIds) {
+                $cell.empty().append($('<span class="forecast-status"></span>').text('Not generated'));
             }
         });
     }
 
+    function clearForecasts(dataTable) {
+        var previousIds = new Set([...forecastsByProduct.keys(), ...pendingForecastIds]);
+        forecastRun++;
+        if (forecastRequest) forecastRequest.abort();
+        forecastRequest = null;
+        forecastsByProduct.clear();
+        pendingForecastIds.clear();
+        if (previousIds.size) updateForecastCells(dataTable, previousIds);
+        $('#generate-forecast').prop('disabled', !reportReady);
+        $('#forecast-progress').empty();
+    }
+
     function loadForecasts(dataTable) {
+        var days = requestedForecastDays();
+        if (!Number.isInteger(days) || days < 1 || days > 366) {
+            $('#forecast-progress').text('Enter a whole number between 1 and 366 for forecast days.');
+            return;
+        }
+
         var ids = dataTable.rows({ page: 'current' }).data().toArray()
             .map(function (row) { return row.id; })
             .filter(function (id) { return !excludedProducts.has(id); });
@@ -532,13 +577,15 @@
                     supplier_id: filters.supplier_id,
                     start_date: filters.start_date,
                     end_date: filters.end_date,
+                    forecast_days: days,
                     refresh: 1
                 }
             }).done(function (response) {
                 if (run !== forecastRun) return;
                 batchIds.forEach(function (id) {
                     var forecast = response.forecasts && response.forecasts[id];
-                    forecastsByProduct.set(id, forecast && Number.isInteger(forecast.forecast_qty) ? forecast : null);
+                    var matchesPeriod = forecast && forecast.forecast_days === days && Number.isInteger(forecast.forecast_qty);
+                    forecastsByProduct.set(id, matchesPeriod ? forecast : null);
                 });
             }).fail(function () {
                 if (run !== forecastRun) return;
@@ -737,6 +784,11 @@
         },
     } );
 
+    $('#forecast-days').on('input', function () {
+        showForecastPeriod();
+        clearForecasts(table);
+    });
+
     $('#generate-forecast').on('click', function () {
         if (reportReady && !pendingForecastIds.size) loadForecasts(table);
     });
@@ -858,16 +910,10 @@
         reportFilters = readReportFilters();
         showForecastPeriod();
         reportReady = false;
-        forecastRun++;
-        if (forecastRequest) forecastRequest.abort();
-        forecastRequest = null;
+        clearForecasts(table);
         aiOrderRun++;
-        forecastsByProduct.clear();
-        pendingForecastIds.clear();
         draftOrders.clear();
         excludedProducts.clear();
-        $('#generate-forecast').prop('disabled', true);
-        $('#forecast-progress').empty();
         setAiGenerateLoading(false);
         $('#ai-order-status').addClass('d-none').text('');
         table.ajax.reload();

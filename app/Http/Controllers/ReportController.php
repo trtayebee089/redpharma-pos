@@ -256,16 +256,18 @@ class ReportController extends Controller
             'supplier_id' => 'required|integer|min:1',
             'start_date' => 'required|date_format:Y-m-d',
             'end_date' => 'required|date_format:Y-m-d',
+            'forecast_days' => 'sometimes|required|integer|min:1|max:366',
             'refresh' => 'sometimes|boolean',
         ]);
         $start = Carbon::createFromFormat('Y-m-d', $input['start_date'])->startOfDay();
         $selectedEnd = Carbon::createFromFormat('Y-m-d', $input['end_date'])->startOfDay();
         $today = now()->startOfDay();
         $end = $selectedEnd->greaterThan($today) ? $today : $selectedEnd;
-        $forecastDays = (int) $start->diffInDays($selectedEnd) + 1;
-        if ($start->greaterThan($end) || $forecastDays > 366) {
+        $selectedDays = (int) $start->diffInDays($selectedEnd) + 1;
+        if ($start->greaterThan($end) || $selectedDays > 366) {
             return response()->json(['message' => 'Invalid report date range.'], 422);
         }
+        $forecastDays = (int) ($input['forecast_days'] ?? $selectedDays);
         $products = Product::leftJoin('categories', 'categories.id', '=', 'products.category_id')
             ->select('products.id', 'products.code', 'products.name', 'products.qty', 'categories.name as category_name')
             ->whereIn('products.id', $input['product_ids'])
