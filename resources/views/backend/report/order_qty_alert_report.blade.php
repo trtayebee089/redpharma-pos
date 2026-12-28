@@ -5,9 +5,12 @@
             <div class="card-header report-filter-header">
                 <div class="report-filter-heading">
                     <h3>Order Report</h3>
-                    <p>Review sales, stock levels and AI-powered replenishment forecasts.</p>
+                    <p>Generate a forecast when needed. Review quantities and save a draft whenever it is ready.</p>
                 </div>
-                <button class="btn btn-outline-primary" id="refresh-ai-forecast" type="button">Refresh AI Forecast</button>
+                <div class="report-filter-actions">
+                    <button class="btn btn-outline-primary" id="generate-forecast" type="button">Generate Forecast</button>
+                    <button class="btn btn-primary" id="submitOrderTable" type="button">Save Draft Order</button>
+                </div>
             </div>
             <div class="card-body report-filter-body">
                 <div class="report-filter-grid">
@@ -29,16 +32,17 @@
                         <button class="btn btn-primary" id="product_order_quantity" type="submit">{{__('file.submit')}}</button>
                         <button class="btn btn-outline-info" id="ai-generate-order" type="button" title="Calculate box quantities for the selected supplier">
                             <i class="fa fa-magic" aria-hidden="true"></i>
-                            <span>AI Generate Order</span>
+                            <span>Generate from sales</span>
                         </button>
                         <a href="{{ route('report.OrderQtyLists') }}" class="btn btn-outline-secondary">View Draft Orders</a>
                     </div>
                 </div>
+                <div id="forecast-progress" role="status"></div>
                 <div id="ai-order-status" class="alert d-none" role="status" aria-live="polite"></div>
             </div>
         </div>
     </div>
-    <div class="table-responsive">
+    <div class="table-responsive order-report-table-container">
         <table id="product-report-table" class="table table-hover" style="width: 100%">
             <thead>
                 <tr>
@@ -65,7 +69,6 @@
                 <th></th>
             </tfoot> --}}
         </table>
-        <button id="submitOrderTable" style="margin-left: 19px;" class="btn btn-primary" type="button">Save Draft Order</button>
 
     </div>
 </section>
@@ -124,8 +127,7 @@
     .report-filter-field .bootstrap-select { width: 100% !important; }
     .report-filter-field .bootstrap-select > .dropdown-toggle { padding: 7px 12px; }
     .report-filter-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
-    .report-filter-actions .btn,
-    .report-filter-header #refresh-ai-forecast {
+    .report-filter-actions .btn {
         display: inline-flex;
         align-items: center;
         justify-content: center;
@@ -143,6 +145,12 @@
     .dark-mode .order-report-filter-card,
     .dark-mode .order-report-filter-card .report-filter-header { border-color: #3b4255; }
     .dark-mode .report-filter-heading p { color: #a8b2c1; }
+    #forecast-progress:not(:empty) { margin-top: 12px; font-size: 12px; }
+    .order-report-table-container {
+        height: auto;
+        max-height: none;
+        overflow-x: auto;
+    }
     #product-report-table { min-width: 1320px; table-layout: fixed; }
     #product-report-table th:nth-child(1) { width: 110px; }
     #product-report-table th:nth-child(3) { width: 160px; }
@@ -327,19 +335,24 @@
         $('.daterangepicker-field').val(start.format('YYYY-MM-DD') + ' To ' + end.format('YYYY-MM-DD'));
     });
 
-    var start_date = $(".product-report-filter input[name=start_date]").val();
-    var end_date = $(".product-report-filter input[name=end_date]").val();
-    var supplier_id = $(".product-report-filter select[name=supplier_id]").val();
-    var supplier_id1 = $('#supplier_id').val();
-    var start_date1 = $('#start_date').val();
-    var end_date1 = $('#end_date').val();
-
-    var forecastDraw = 0;
+    var reportFilters = readReportFilters();
+    var reportReady = false;
+    var forecastRun = 0;
     var forecastRequest;
     var aiOrderRun = 0;
-    var generatedQuantitiesByProduct = {};
-    var generatedRowsByProduct = {};
-    var excludedGeneratedProducts = {};
+    var forecastsByProduct = new Map();
+    var pendingForecastIds = new Set();
+    var draftOrders = new Map();
+    var excludedProducts = new Set();
+
+    function readReportFilters() {
+        return {
+            supplier_id: $('#supplier_id').val(),
+            start_date: $('#start_date').val(),
+            end_date: $('#end_date').val()
+        };
+    }
+
     $('#product-report-table').tooltip({selector: '.forecast-info', container: 'body', trigger: 'hover focus'});
 
     function setAiOrderStatus(type, message) {
@@ -357,7 +370,7 @@
             $button.find('span').text(progress || 'Generating…');
         } else {
             $button.find('i').attr('class', 'fa fa-magic');
-            $button.find('span').text('AI Generate Order');
+            $button.find('span').text('Generate from sales');
         }
     }
 
@@ -389,70 +402,36 @@
         return shortage > 0 ? Math.ceil(shortage / piecesPerBox) : 0;
     }
 
-    function applyGeneratedQuantities(dataTable) {
-        dataTable.rows({page: 'current'}).every(function () {
-            var row = this.data();
-            var quantities = generatedQuantitiesByProduct[row.id];
-            if (!quantities) return;
-            var $row = $(this.node());
-            $row.toggleClass('d-none', Boolean(excludedGeneratedProducts[row.id]));
-            $row.find('.box-qty-input').val(quantities.box_qty);
-            $row.find('.stripe-qty-input').val(quantities.stripe_qty);
-            $row.find('.order-qty-input').val(quantities.order_qty);
-        });
+    function showDraftQuantities(dataTable, rowIndex, quantities) {
+        $(dataTable.cell(rowIndex, 6).node()).find('.box-qty-input').val(quantities.box_qty);
+        $(dataTable.cell(rowIndex, 7).node()).find('.stripe-qty-input').val(quantities.stripe_qty);
+        $(dataTable.cell(rowIndex, 8).node()).find('.order-qty-input').val(quantities.order_qty);
     }
 
-    function rememberEditedQuantities($row) {
-        var productId = parseInt($row.find('.order-id-input').val(), 10);
-        if (!productId || !generatedQuantitiesByProduct[productId]) return;
-        generatedQuantitiesByProduct[productId] = {
-            box_qty: normalizedQuantity($row.find('.box-qty-input').val()),
-            stripe_qty: normalizedQuantity($row.find('.stripe-qty-input').val()),
-            order_qty: normalizedQuantity($row.find('.order-qty-input').val())
-        };
-    }
-
-    function draftOrdersForSubmission() {
-        $('#product-report-table tbody tr').each(function () {
-            rememberEditedQuantities($(this));
-        });
-
-        var generatedProductIds = Object.keys(generatedRowsByProduct);
-        if (generatedProductIds.length) {
-            return generatedProductIds.map(function (productId) {
-                if (excludedGeneratedProducts[productId]) return null;
-                var row = generatedRowsByProduct[productId];
-                var quantities = generatedQuantitiesByProduct[productId] || {};
-                return {
-                    code: row.code || '',
-                    name: row.name || '',
-                    product_id: row.id,
-                    category: row.category || '',
-                    sold_qty: normalizedQuantity(row.sold_qty),
-                    in_stock: normalizedQuantity(row.in_stock),
-                    box_qty: normalizedQuantity(quantities.box_qty),
-                    stripe_qty: normalizedQuantity(quantities.stripe_qty),
-                    order_qty: normalizedQuantity(quantities.order_qty)
-                };
-            }).filter(Boolean);
+    function setDraftOrder(row, quantities) {
+        if (quantities.order_qty <= 0) {
+            draftOrders.delete(row.id);
+            return;
         }
 
-        var orders = [];
-        $('#product-report-table tbody tr').not('.d-none').each(function () {
-            var $row = $(this);
-            orders.push({
-                code: $row.find('td:eq(0)').text().trim(),
-                name: $row.find('td:eq(1)').text().trim(),
-                product_id: $row.find('.order-id-input').val(),
-                category: $row.find('td:eq(2)').text().trim(),
-                sold_qty: normalizedQuantity($row.find('td:eq(3)').text().trim()),
-                in_stock: normalizedQuantity($row.find('td:eq(4)').text().trim()),
-                box_qty: normalizedQuantity($row.find('.box-qty-input').val()),
-                stripe_qty: normalizedQuantity($row.find('.stripe-qty-input').val()),
-                order_qty: normalizedQuantity($row.find('.order-qty-input').val())
-            });
+        draftOrders.set(row.id, {
+            code: row.code || '',
+            name: row.name || '',
+            product_id: row.id,
+            category: row.category || '',
+            sold_qty: normalizedQuantity(row.sold_qty),
+            in_stock: Number(row.in_stock) || 0,
+            ...quantities
         });
-        return orders;
+    }
+
+    function applyDraftQuantities(dataTable) {
+        dataTable.rows({ page: 'current' }).every(function () {
+            var productId = this.data().id;
+            $(this.node()).toggleClass('d-none', excludedProducts.has(productId));
+            var quantities = draftOrders.get(productId);
+            if (quantities) showDraftQuantities(dataTable, this.index(), quantities);
+        });
     }
 
     function forecastState($cell, state) {
@@ -497,19 +476,44 @@
         return 'Forecast: ' + values[0] + '; Order: ' + values[1] + '; Confidence: ' + $cell.find('.forecast-confidence').text();
     }
 
-    function loadForecasts(dataTable, refresh) {
-        var draw = ++forecastDraw;
-        if (forecastRequest) forecastRequest.abort();
+    function updateForecastCells(dataTable, productIds) {
+        dataTable.rows({ page: 'current' }).every(function () {
+            var productId = this.data().id;
+            if (productIds && !productIds.has(productId)) return;
 
-        var ids = dataTable.rows({ page: 'current' }).data().toArray().map(function (row) { return row.id; });
-        var filters = dataTable.ajax.params();
+            var $cell = $(dataTable.cell(this.index(), 5).node());
+            if (pendingForecastIds.has(productId)) {
+                forecastState($cell, 'loading');
+            } else if (forecastsByProduct.has(productId)) {
+                var forecast = forecastsByProduct.get(productId);
+                if (forecast) {
+                    showForecast($cell, forecast);
+                } else {
+                    forecastState($cell, 'unavailable');
+                }
+            }
+        });
+    }
+
+    function loadForecasts(dataTable) {
+        var ids = dataTable.rows({ page: 'current' }).data().toArray()
+            .map(function (row) { return row.id; })
+            .filter(function (id) { return !excludedProducts.has(id); });
+        if (!ids.length) {
+            $('#forecast-progress').text('No products to forecast for this selection.');
+            return;
+        }
+
+        var run = ++forecastRun;
+        var filters = reportFilters;
         var offset = 0;
+        $('#generate-forecast').prop('disabled', true);
+        pendingForecastIds = new Set(ids);
+        updateForecastCells(dataTable, pendingForecastIds);
+        $('#forecast-progress').text('Processing forecasts: 0 of ' + ids.length + '.');
 
         function requestNextBatch() {
-            if (draw !== forecastDraw || offset >= ids.length) return;
-
             var batchIds = ids.slice(offset, offset + 20);
-            offset += batchIds.length;
             forecastRequest = $.ajax({
                 url: "{{ route('report.OrderqtyAiForecast') }}",
                 type: 'POST',
@@ -518,30 +522,29 @@
                     supplier_id: filters.supplier_id,
                     start_date: filters.start_date,
                     end_date: filters.end_date,
-                    refresh: refresh ? 1 : 0
+                    refresh: 1
                 }
             }).done(function (response) {
-                if (draw !== forecastDraw) return;
-                dataTable.rows({ page: 'current' }).every(function () {
-                    var id = this.data().id;
-                    if (batchIds.indexOf(id) === -1) return;
-
-                    var $cell = $(dataTable.cell(this.index(), 5).node());
-                    var forecast = response.forecasts && response.forecasts[id];
-                    if (forecast) {
-                        showForecast($cell, forecast);
-                    } else {
-                        forecastState($cell, 'unavailable');
-                    }
+                if (run !== forecastRun) return;
+                batchIds.forEach(function (id) {
+                    forecastsByProduct.set(id, (response.forecasts && response.forecasts[id]) || null);
                 });
             }).fail(function () {
-                if (draw !== forecastDraw) return;
-                dataTable.rows({ page: 'current' }).every(function () {
-                    if (batchIds.indexOf(this.data().id) !== -1) {
-                        forecastState($(dataTable.cell(this.index(), 5).node()), 'unavailable');
-                    }
-                });
-            }).always(requestNextBatch);
+                if (run !== forecastRun) return;
+                batchIds.forEach(function (id) { forecastsByProduct.set(id, null); });
+            }).always(function () {
+                if (run !== forecastRun) return;
+                batchIds.forEach(function (id) { pendingForecastIds.delete(id); });
+                updateForecastCells(dataTable, new Set(batchIds));
+                offset += batchIds.length;
+                $('#forecast-progress').text('Forecasts processed: ' + offset + ' of ' + ids.length + '.');
+                if (offset < ids.length) {
+                    requestNextBatch();
+                } else {
+                    forecastRequest = null;
+                    $('#generate-forecast').prop('disabled', !reportReady);
+                }
+            });
         }
 
         requestNextBatch();
@@ -552,12 +555,10 @@
         autoWidth: false,
         serverSide: true,
          ajax: {
-            url: "product-order-report-data",
+            url: "{{ route('report.OrderqtyRepotData') }}",
             type: "GET",
             data: function (d) {
-                d.supplier_id = $('#supplier_id').val();
-                d.start_date = $('#start_date').val();
-                d.end_date = $('#end_date').val();
+                $.extend(d, reportFilters);
             }
         },
 
@@ -572,7 +573,7 @@
                 className: 'forecast-td',
                 orderable: false,
                 searchable: false,
-                render: function () { return '<div class="forecast-cell forecast-loading"><div class="forecast-metrics"><span class="forecast-metric"><strong class="forecast-value">…</strong><span class="forecast-label">Forecast</span></span><span class="forecast-metric"><strong class="forecast-value">…</strong><span class="forecast-label">Order</span></span></div><div class="forecast-meta forecast-status">Analyzing</div></div>'; }
+                render: function () { return '<span class="forecast-status">Not generated</span>'; }
             },
             {
                 data: 'box_qty',
@@ -627,6 +628,7 @@
             { targets: [6, 7, 8], width: '108px' },
             { targets: 9, width: '50px' }
         ],
+        pageLength: 500,
         lengthMenu: [[50, 100, 500], [50, 100, 500]],
         dom: '<"row"lfB>rtip',
         buttons: [
@@ -717,23 +719,24 @@
         ],
         drawCallback: function () {
             var dataTable = this.api();
-            applyGeneratedQuantities(dataTable);
-            loadForecasts(dataTable, false);
+            reportReady = true;
+            applyDraftQuantities(dataTable);
+            updateForecastCells(dataTable);
+            $('#generate-forecast').prop('disabled', pendingForecastIds.size > 0);
         },
     } );
 
-    $('#refresh-ai-forecast').on('click', function () {
-        table.rows({ page: 'current' }).every(function () {
-            forecastState($(table.cell(this.index(), 5).node()), 'loading');
-        });
-        loadForecasts(table, true);
+    $('#generate-forecast').on('click', function () {
+        if (reportReady && !pendingForecastIds.size) loadForecasts(table);
     });
 
     $('#ai-generate-order').on('click', function () {
-        if ($(this).prop('disabled')) return;
+        if ($(this).prop('disabled') || !reportReady) return;
         var browserRun = ++aiOrderRun;
-        var selectedSupplierId = $('#supplier_id').val();
-        var selectedSupplierName = $('#supplier_id option:selected').text().trim();
+        var selectedSupplierId = reportFilters.supplier_id;
+        var selectedSupplierName = $('#supplier_id option').filter(function () {
+            return this.value === selectedSupplierId;
+        }).text().trim();
         if (!selectedSupplierId) {
             setAiOrderStatus('warning', 'Select a supplier before generating order quantities.');
             return;
@@ -746,8 +749,8 @@
         request.length = 100000;
         request.search = {value: '', regex: false};
         request.supplier_id = selectedSupplierId;
-        request.start_date = $('#start_date').val();
-        request.end_date = $('#end_date').val();
+        request.start_date = reportFilters.start_date;
+        request.end_date = reportFilters.end_date;
 
         $.ajax({
             url: "{{ route('report.OrderqtyRepotData') }}",
@@ -762,9 +765,7 @@
                 return;
             }
 
-            generatedQuantitiesByProduct = {};
-            generatedRowsByProduct = {};
-            excludedGeneratedProducts = {};
+            var generatedOrders = new Map();
             var processed = 0;
             var orderLines = 0;
 
@@ -775,8 +776,7 @@
                     var row = rows[processed];
                     var boxQty = boxQuantityFromShortage(row);
                     var quantities = convertedQuantitiesFromBox(row, boxQty);
-                    generatedRowsByProduct[row.id] = row;
-                    generatedQuantitiesByProduct[row.id] = quantities;
+                    generatedOrders.set(row, quantities);
                     if (quantities.box_qty > 0) orderLines++;
                 }
                 setAiGenerateLoading(true, 'Calculating ' + processed + '/' + rows.length + '…');
@@ -786,7 +786,14 @@
                     return;
                 }
 
-                applyGeneratedQuantities(table);
+                draftOrders.clear();
+                excludedProducts.clear();
+                generatedOrders.forEach(function (quantities, row) { setDraftOrder(row, quantities); });
+                table.rows({ page: 'current' }).every(function () {
+                    var quantities = draftOrders.get(this.data().id) || convertedQuantitiesFromBox(this.data(), 0);
+                    showDraftQuantities(table, this.index(), quantities);
+                    $(this.node()).removeClass('d-none');
+                });
                 setAiGenerateLoading(false);
                 setAiOrderStatus('success', 'Box quantities generated for ' + selectedSupplierName + '. ' + orderLines + ' medicines require boxes; the remaining medicines stay at 0. Stripe and order quantities were derived using the existing pack conversion and are ready for review.');
             }
@@ -801,9 +808,8 @@
 
     $('#submitOrderTable').on('click', function () {
         var $button = $(this);
-        var tableData = draftOrdersForSubmission();
-        var positiveOrderCount = tableData.filter(function (order) { return order.order_qty > 0; }).length;
-        if (!positiveOrderCount) {
+        var orders = Array.from(draftOrders.values());
+        if (!orders.length) {
             setAiOrderStatus('warning', 'Enter at least one order quantity before saving the draft.');
             return;
         }
@@ -816,11 +822,10 @@
             dataType: 'json',
             contentType: 'application/json; charset=UTF-8',
             data: JSON.stringify({
-                _token: $('meta[name="csrf-token"]').attr('content'),
-                orders: tableData,
-                supplierId: $('#supplier_id').val(),
-                startDate: $('#start_date').val(),
-                endDate: $('#end_date').val()
+                orders: orders,
+                supplierId: reportFilters.supplier_id,
+                startDate: reportFilters.start_date,
+                endDate: reportFilters.end_date
             }),
             success: function (response) {
                 setAiOrderStatus('success', response.message || 'Draft order saved. The quantities are ready for review.');
@@ -838,155 +843,65 @@
 
 
 
-    $('button#product_order_quantity').on('click', function () {
-        aiOrderRun++;
-        forecastDraw++;
+    $('#product_order_quantity').on('click', function () {
+        reportFilters = readReportFilters();
+        reportReady = false;
+        forecastRun++;
         if (forecastRequest) forecastRequest.abort();
-        generatedQuantitiesByProduct = {};
-        generatedRowsByProduct = {};
-        excludedGeneratedProducts = {};
+        forecastRequest = null;
+        aiOrderRun++;
+        forecastsByProduct.clear();
+        pendingForecastIds.clear();
+        draftOrders.clear();
+        excludedProducts.clear();
+        $('#generate-forecast').prop('disabled', true);
+        $('#forecast-progress').empty();
         setAiGenerateLoading(false);
         $('#ai-order-status').addClass('d-none').text('');
         table.ajax.reload();
     });
-    // Automatic calculation functionality for all three fields
-    $(document).on('input', '.box-qty-input', function () {
-        let row = $(this).data('row');
-        let boxQty = parseFloat($(this).val()) || 0;
-        rememberEditedQuantities($(this).closest('tr'));
-        
-        // Get the product data from the row
-        let productId = $(this).closest('tr').find('.order-id-input').val();
-        
-        // Fetch product data to get the conversion rates
-        $.ajax({
-            url: 'get-product-conversion-data',
-            type: 'GET',
-            data: { product_id: productId },
-            success: function(response) {
-                let productBoxQty = parseFloat(response.box_qty) || 1;
-                let productStripeQty = parseFloat(response.stripe_qty) || 1;
-                let productPieceQty = parseFloat(response.piece_qty) || 1;
-                
-                // Calculate Stripe Qty: Box Qty * Product's stripe_qty per box
-                let stripeQty = boxQty * productStripeQty;
-                
-                // Calculate Order Qty (Piece Qty): Stripe Qty * Product's piece_qty per stripe
-                let orderQty = stripeQty * productPieceQty;
-                
-                // Update the stripe qty and order qty fields
-                $('.box-qty-input[data-row="' + row + '"]').closest('tr').find('.stripe-qty-input').val(stripeQty);
-                $('.box-qty-input[data-row="' + row + '"]').closest('tr').find('.order-qty-input').val(orderQty);
-                rememberEditedQuantities($('.box-qty-input[data-row="' + row + '"]').closest('tr'));
-                
-                console.log(`Row ${row} Box Qty: ${boxQty}, Stripe Qty: ${stripeQty}, Order Qty: ${orderQty}`);
-            },
-            error: function() {
-                // Fallback calculation if AJAX fails
-                let stripeQty = boxQty * 10; // Default: 1 box = 10 stripes
-                let orderQty = stripeQty * 5; // Default: 1 stripe = 5 pieces
-                
-                $('.box-qty-input[data-row="' + row + '"]').closest('tr').find('.stripe-qty-input').val(stripeQty);
-                $('.box-qty-input[data-row="' + row + '"]').closest('tr').find('.order-qty-input').val(orderQty);
-                rememberEditedQuantities($('.box-qty-input[data-row="' + row + '"]').closest('tr'));
-            }
-        });
-    });
 
-    $(document).on('input', '.stripe-qty-input', function () {
-        let row = $(this).data('row');
-        let stripeQty = parseFloat($(this).val()) || 0;
-        rememberEditedQuantities($(this).closest('tr'));
-        
-        // Get the product data from the row
-        let productId = $(this).closest('tr').find('.order-id-input').val();
-        
-        // Fetch product data to get the conversion rates
-        $.ajax({
-            url: 'get-product-conversion-data',
-            type: 'GET',
-            data: { product_id: productId },
-            success: function(response) {
-                let productBoxQty = parseFloat(response.box_qty) || 1;
-                let productStripeQty = parseFloat(response.stripe_qty) || 1;
-                let productPieceQty = parseFloat(response.piece_qty) || 1;
-                
-                // Calculate Box Qty: Stripe Qty / Product's stripe_qty per box
-                let boxQty = stripeQty / productStripeQty;
-                
-                // Calculate Order Qty (Piece Qty): Stripe Qty * Product's piece_qty per stripe
-                let orderQty = stripeQty * productPieceQty;
-                
-                // Update the box qty and order qty fields
-                $('.stripe-qty-input[data-row="' + row + '"]').closest('tr').find('.box-qty-input').val(boxQty);
-                $('.stripe-qty-input[data-row="' + row + '"]').closest('tr').find('.order-qty-input').val(orderQty);
-                rememberEditedQuantities($('.stripe-qty-input[data-row="' + row + '"]').closest('tr'));
-                
-                console.log(`Row ${row} Box Qty: ${boxQty}, Stripe Qty: ${stripeQty}, Order Qty: ${orderQty}`);
-            },
-            error: function() {
-                // Fallback calculation if AJAX fails
-                let boxQty = stripeQty / 10; // Default: 1 box = 10 stripes
-                let orderQty = stripeQty * 5; // Default: 1 stripe = 5 pieces
-                
-                $('.stripe-qty-input[data-row="' + row + '"]').closest('tr').find('.box-qty-input').val(boxQty);
-                $('.stripe-qty-input[data-row="' + row + '"]').closest('tr').find('.order-qty-input').val(orderQty);
-                rememberEditedQuantities($('.stripe-qty-input[data-row="' + row + '"]').closest('tr'));
-            }
-        });
-    });
+    $('#product-report-table').on('input', '.box-qty-input, .stripe-qty-input, .order-qty-input', function () {
+        var row = table.row($(this).closest('tr'));
+        var product = row.data();
+        if (!reportReady || !product || excludedProducts.has(product.id)) return;
 
-    $(document).on('input', '.order-qty-input', function () {
-        let row = $(this).data('row');
-        let orderQty = parseFloat($(this).val()) || 0;
-        rememberEditedQuantities($(this).closest('tr'));
-        
-        // Get the product data from the row
-        let productId = $(this).closest('tr').find('.order-id-input').val();
-        
-        // Fetch product data to get the conversion rates
-        $.ajax({
-            url: 'get-product-conversion-data',
-            type: 'GET',
-            data: { product_id: productId },
-            success: function(response) {
-                let productBoxQty = parseFloat(response.box_qty) || 1;
-                let productStripeQty = parseFloat(response.stripe_qty) || 1;
-                let productPieceQty = parseFloat(response.piece_qty) || 1;
-                
-                // Calculate Stripe Qty: Order Qty / Product's piece_qty per stripe
-                let stripeQty = orderQty / productPieceQty;
-                
-                // Calculate Box Qty: Stripe Qty / Product's stripe_qty per box
-                let boxQty = stripeQty / productStripeQty;
-                
-                // Update the box qty and stripe qty fields
-                $('.order-qty-input[data-row="' + row + '"]').closest('tr').find('.box-qty-input').val(boxQty);
-                $('.order-qty-input[data-row="' + row + '"]').closest('tr').find('.stripe-qty-input').val(stripeQty);
-                rememberEditedQuantities($('.order-qty-input[data-row="' + row + '"]').closest('tr'));
-                
-                console.log(`Row ${row} Box Qty: ${boxQty}, Stripe Qty: ${stripeQty}, Order Qty: ${orderQty}`);
-            },
-            error: function() {
-                // Fallback calculation if AJAX fails
-                let stripeQty = orderQty / 5; // Default: 1 stripe = 5 pieces
-                let boxQty = stripeQty / 10; // Default: 1 box = 10 stripes
-                
-                $('.order-qty-input[data-row="' + row + '"]').closest('tr').find('.box-qty-input').val(boxQty);
-                $('.order-qty-input[data-row="' + row + '"]').closest('tr').find('.stripe-qty-input').val(stripeQty);
-                rememberEditedQuantities($('.order-qty-input[data-row="' + row + '"]').closest('tr'));
-            }
-        });
-    });
-    $(document).on('click', '.delete-row-tabel', function () {
-        var $row = $(this).closest('tr');
-        var productId = parseInt($row.find('.order-id-input').val(), 10);
-        if (productId && generatedRowsByProduct[productId]) {
-            excludedGeneratedProducts[productId] = true;
+        var quantity = normalizedQuantity(this.value);
+        var stripesPerBox = Math.max(1, parseFloat(product.package_stripe_qty) || 1);
+        var piecesPerStripe = Math.max(1, parseFloat(product.package_piece_qty) || 1);
+        var quantities;
+
+        if ($(this).hasClass('box-qty-input')) {
+            quantities = convertedQuantitiesFromBox(product, quantity);
+        } else if ($(this).hasClass('stripe-qty-input')) {
+            quantities = {
+                box_qty: normalizedQuantity(quantity / stripesPerBox),
+                stripe_qty: quantity,
+                order_qty: normalizedQuantity(quantity * piecesPerStripe)
+            };
+        } else {
+            quantities = {
+                box_qty: normalizedQuantity(quantity / piecesPerStripe / stripesPerBox),
+                stripe_qty: normalizedQuantity(quantity / piecesPerStripe),
+                order_qty: quantity
+            };
         }
+
+        var activeInput = this;
+        [quantities.box_qty, quantities.stripe_qty, quantities.order_qty].forEach(function (value, index) {
+            var $input = $(table.cell(row.index(), index + 6).node()).find('input[type="number"]');
+            if ($input[0] !== activeInput) $input.val(value);
+        });
+        setDraftOrder(product, quantities);
+    });
+
+    $('#product-report-table').on('click', '.delete-row-tabel', function () {
+        var $row = $(this).closest('tr');
+        var product = table.row($row).data();
+        if (!reportReady || !product) return;
+        excludedProducts.add(product.id);
+        draftOrders.delete(product.id);
         $row.addClass('d-none');
     });
-// });
-
 </script>
 @endpush
