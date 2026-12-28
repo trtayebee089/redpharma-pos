@@ -119,7 +119,7 @@
                     @forelse($orders as $order)
                         <tr>
                             <td>{{ strtoupper($order->reference_no) }}</td><td>{{ $order->created_at->toDateString() }}</td>
-                            <td>{{ $order->tracking?->rider?->full_name ?? 'â€”' }}</td>
+                            <td>{{ $order->tracking?->rider?->full_name ?? '-' }}</td>
                             <td>{{ ucfirst(str_replace('_', ' ', $order->tracking?->current_status ?? 'untracked')) }}</td><td>{{ $order->onlinePaymentLabel() }}</td>
                             <td>{{ number_format($order->grand_total, 2) }}</td><td>{{ number_format($order->payments->sum('amount'), 2) }}</td>
                             <td>{{ number_format($order->courierReceipt?->amount ?? 0, 2) }}</td>
@@ -130,7 +130,7 @@
                                     <td>{{ number_format($order->gross_cod, 2) }}</td><td>{{ number_format($order->fees, 2) }}</td>
                                     <td>{{ number_format($order->adjustments, 2) }}</td><td>{{ number_format($order->gross_cod - $order->fees + $order->adjustments, 2) }}</td>
                                 @else
-                                    <td>Unsettled</td><td>â€”</td><td>â€”</td><td>â€”</td><td>â€”</td>
+                                    <td>Unsettled</td><td>-</td><td>-</td><td>-</td><td>-</td>
                                 @endif
                             @endif
                         </tr>

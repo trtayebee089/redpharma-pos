@@ -2,7 +2,7 @@
 @push('css')
 <style>
     @media (min-width: 1200px) {
-        .dashboard-summary-cell { flex: 0 0 20%; max-width: 20%; }
+        .dashboard-summary-cell { flex: 0 0 16.6667%; max-width: 16.6667%; }
     }
 </style>
 @endpush
@@ -133,7 +133,15 @@
                     <div>
                         <div class="count-number online-sales-data">{{ number_format($onlineSales['total'], $general_setting->decimal, '.', '') }}</div>
                         <div class="name"><strong style="color: #137d77">Online Order Sales</strong></div>
-                        <small><span class="online-orders-count">{{ $onlineSales['count'] }}</span> delivered</small>
+                    </div>
+                  </div>
+                </div>
+                <div class="dashboard-summary-cell col-12 col-sm-6">
+                  <div class="wrapper count-title">
+                    <div class="icon"><i class="fa fa-truck" style="color: #5866a8"></i></div>
+                    <div>
+                        <div class="count-number online-transit-data">{{ $onlineInTransit }}</div>
+                        <div class="name"><strong style="color: #5866a8">Online Orders In Transit</strong></div>
                     </div>
                   </div>
                 </div>
@@ -622,7 +630,7 @@
         $('.purchase_return-data').show(500);
 
         $('.online-sales-data').text(Number(data[4].total).toFixed({{ $general_setting->decimal }}));
-        $('.online-orders-count').text(data[4].count);
+        $('.online-transit-data').text(data[5]);
     }
 </script>
 @endpush

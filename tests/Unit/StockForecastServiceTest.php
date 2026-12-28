@@ -44,7 +44,7 @@ class StockForecastServiceTest extends TestCase
         Http::fake(['api.openai.com/v1/responses' => Http::response([
             'status' => 'completed', 'output' => [['content' => [['type' => 'output_text', 'text' => json_encode([
                 'forecasts' => [
-                    ['id' => 1, 'forecast_qty' => 35, 'recommended_order_qty' => 99, 'confidence' => 'medium', 'reason' => 'Recent sales rose.'],
+                    ['id' => 1, 'forecast_qty' => 35, 'recommended_order_qty' => 99, 'confidence' => 'medium', 'reason' => str_repeat('Recent sales rose. ', 16)],
                     ['id' => 2, 'forecast_qty' => 4, 'recommended_order_qty' => 4, 'confidence' => 'low', 'reason' => 'Little history.'],
                 ],
             ])]]]],
@@ -61,6 +61,7 @@ class StockForecastServiceTest extends TestCase
         $this->assertSame(15, $result[1]['recommended_order_qty']);
         $this->assertSame(0, $result[2]['recommended_order_qty']);
         $this->assertSame('ai', $result[1]['source']);
+        $this->assertSame(240, mb_strlen($result[1]['reason']));
         $this->assertSame(8, $result[1]['forecast_days']);
         $this->assertSame(35, $result[1]['forecast_qty']);
         $this->assertSame(35, $result[1]['forecast_7_days']);

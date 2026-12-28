@@ -104,7 +104,7 @@ class StockForecastService
 
     private function cacheKey($product, Carbon $start, Carbon $end, int $forecastDays): string
     {
-        return 'stock_forecast:v3:'.$product->id.':'.$start->toDateString().':'.$end->toDateString().':'.$forecastDays.':'.sha1((string) $product->qty);
+        return 'stock_forecast:v4:'.$product->id.':'.$start->toDateString().':'.$end->toDateString().':'.$forecastDays.':'.sha1((string) $product->qty);
     }
 
     private function requestBatch(array $products, Carbon $end, int $forecastDays): array
@@ -136,7 +136,7 @@ class StockForecastService
                 'store' => false,
                 'max_output_tokens' => 2000,
                 'input' => [
-                    ['role' => 'system', 'content' => 'You assist a pharmacy inventory system. Estimate each product\'s demand for the forecast_days days starting on forecast_from using supplied historical sales. The forecast_qty field is the total demand over that period. Do not invent sales or seasonality without evidence. Consider recent trend, spikes, drops, zero-sales days, and longer history. Use low confidence when data is insufficient. Return only valid JSON. Recommended order is the nonnegative difference between forecast demand and usable current stock, rounded to whole units. This is advice only.'],
+                    ['role' => 'system', 'content' => 'You assist a pharmacy inventory system. Estimate each product\'s demand for the forecast_days days starting on forecast_from using supplied historical sales. The forecast_qty field is the total demand over that period. Do not invent sales or seasonality without evidence. Consider recent trend, spikes, drops, zero-sales days, and longer history. Use low confidence when data is insufficient. Return only valid JSON. Keep each reason under 240 characters. Recommended order is the nonnegative difference between forecast demand and usable current stock, rounded to whole units. This is advice only.'],
                     ['role' => 'user', 'content' => json_encode(['forecast_from' => $end->copy()->addDay()->toDateString(), 'forecast_days' => $forecastDays, 'products' => $products])],
                 ],
                 'text' => ['format' => ['type' => 'json_schema', 'name' => 'stock_forecasts', 'strict' => true, 'schema' => $schema]],
@@ -164,7 +164,7 @@ class StockForecastService
             if (!is_int($id) || !isset($byId[$id]) || !is_int($row['forecast_qty'] ?? null) || $row['forecast_qty'] < 0
                 || !is_int($row['recommended_order_qty'] ?? null) || $row['recommended_order_qty'] < 0
                 || !in_array($row['confidence'] ?? null, ['low', 'medium', 'high'], true)
-                || !is_string($row['reason'] ?? null) || trim($row['reason']) === '' || mb_strlen($row['reason']) > 240) {
+                || !is_string($row['reason'] ?? null) || trim($row['reason']) === '') {
                 continue;
             }
             $demand = $row['forecast_qty'];
@@ -172,7 +172,7 @@ class StockForecastService
                 'forecast_qty' => $demand,
                 'recommended_order_qty' => max(0, (int) ceil($demand - $byId[$id]['current_stock'])),
                 'confidence' => $row['confidence'],
-                'reason' => trim($row['reason']),
+                'reason' => mb_substr(trim($row['reason']), 0, 240),
                 'source' => 'ai',
             ];
         }
