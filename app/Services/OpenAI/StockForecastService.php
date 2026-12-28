@@ -13,17 +13,18 @@ use Throwable;
 class StockForecastService
 {
     /** Forecast only the products on one visible table page. */
-    public function forecasts($products, Carbon $start, Carbon $end, bool $refresh = false): array
+    public function forecasts($products, Carbon $start, Carbon $end, bool $refresh = false, ?int $forecastDays = null): array
     {
         $products = $products->values();
         if ($products->isEmpty()) {
             return [];
         }
 
+        $forecastDays ??= (int) $start->diffInDays($end) + 1;
         $results = [];
         $missing = [];
         foreach ($products as $product) {
-            $key = $this->cacheKey($product, $start, $end);
+            $key = $this->cacheKey($product, $start, $end, $forecastDays);
             $cached = $refresh ? null : Cache::get($key);
             if (is_array($cached)) {
                 $results[$product->id] = $cached;
@@ -85,25 +86,28 @@ class StockForecastService
 
         $ai = [];
         try {
-            $ai = $this->requestBatch(array_values($payload), $end);
+            $ai = $this->requestBatch(array_values($payload), $end, $forecastDays);
         } catch (Throwable $e) {
             Log::warning('Stock forecast OpenAI batch failed', ['exception' => $e->getMessage()]);
         }
         foreach ($payload as $id => $item) {
-            $forecast = $ai[$id] ?? $this->fallback($item);
+            $forecast = $ai[$id] ?? $this->fallback($item, $forecastDays);
+            $forecast['forecast_days'] = $forecastDays;
+            // Existing report tabs still read the old field until they reload.
+            $forecast['forecast_7_days'] = $forecast['forecast_qty'];
             $forecast['selected_period_sold_qty'] = $item['selected_period_sold_qty'];
             $results[$id] = $forecast;
-            Cache::put($this->cacheKey($missing[$id], $start, $end), $forecast, now()->addMinutes(($forecast['source'] ?? '') === 'ai' ? 720 : 20));
+            Cache::put($this->cacheKey($missing[$id], $start, $end, $forecastDays), $forecast, now()->addMinutes(($forecast['source'] ?? '') === 'ai' ? 720 : 20));
         }
         return $results;
     }
 
-    private function cacheKey($product, Carbon $start, Carbon $end): string
+    private function cacheKey($product, Carbon $start, Carbon $end, int $forecastDays): string
     {
-        return 'stock_forecast:v2:'.$product->id.':'.$start->toDateString().':'.$end->toDateString().':'.sha1((string) $product->qty);
+        return 'stock_forecast:v3:'.$product->id.':'.$start->toDateString().':'.$end->toDateString().':'.$forecastDays.':'.sha1((string) $product->qty);
     }
 
-    private function requestBatch(array $products, Carbon $end): array
+    private function requestBatch(array $products, Carbon $end, int $forecastDays): array
     {
         $key = config('services.openai.api_key');
         if (!$key) {
@@ -115,12 +119,12 @@ class StockForecastService
                 'type' => 'object',
                 'properties' => [
                     'id' => ['type' => 'integer'],
-                    'forecast_7_days' => ['type' => 'integer'],
+                    'forecast_qty' => ['type' => 'integer'],
                     'recommended_order_qty' => ['type' => 'integer'],
                     'confidence' => ['type' => 'string', 'enum' => ['low', 'medium', 'high']],
                     'reason' => ['type' => 'string'],
                 ],
-                'required' => ['id', 'forecast_7_days', 'recommended_order_qty', 'confidence', 'reason'],
+                'required' => ['id', 'forecast_qty', 'recommended_order_qty', 'confidence', 'reason'],
                 'additionalProperties' => false,
             ]]],
             'required' => ['forecasts'],
@@ -132,8 +136,8 @@ class StockForecastService
                 'store' => false,
                 'max_output_tokens' => 2000,
                 'input' => [
-                    ['role' => 'system', 'content' => 'You assist a pharmacy inventory system. Estimate each product\'s demand for the next 7 days using supplied historical sales. Do not invent sales or seasonality without evidence. Consider recent trend, spikes, drops, zero-sales days, and longer history. Use low confidence when data is insufficient. Return only valid JSON. Recommended order is the nonnegative difference between forecast demand and usable current stock, rounded to whole units. This is advice only.'],
-                    ['role' => 'user', 'content' => json_encode(['forecast_from' => $end->copy()->addDay()->toDateString(), 'forecast_days' => 7, 'products' => $products])],
+                    ['role' => 'system', 'content' => 'You assist a pharmacy inventory system. Estimate each product\'s demand for the forecast_days days starting on forecast_from using supplied historical sales. The forecast_qty field is the total demand over that period. Do not invent sales or seasonality without evidence. Consider recent trend, spikes, drops, zero-sales days, and longer history. Use low confidence when data is insufficient. Return only valid JSON. Recommended order is the nonnegative difference between forecast demand and usable current stock, rounded to whole units. This is advice only.'],
+                    ['role' => 'user', 'content' => json_encode(['forecast_from' => $end->copy()->addDay()->toDateString(), 'forecast_days' => $forecastDays, 'products' => $products])],
                 ],
                 'text' => ['format' => ['type' => 'json_schema', 'name' => 'stock_forecasts', 'strict' => true, 'schema' => $schema]],
             ]);
@@ -157,15 +161,15 @@ class StockForecastService
         $valid = [];
         foreach ($decoded['forecasts'] as $row) {
             $id = $row['id'] ?? null;
-            if (!is_int($id) || !isset($byId[$id]) || !is_int($row['forecast_7_days'] ?? null) || $row['forecast_7_days'] < 0
+            if (!is_int($id) || !isset($byId[$id]) || !is_int($row['forecast_qty'] ?? null) || $row['forecast_qty'] < 0
                 || !is_int($row['recommended_order_qty'] ?? null) || $row['recommended_order_qty'] < 0
                 || !in_array($row['confidence'] ?? null, ['low', 'medium', 'high'], true)
                 || !is_string($row['reason'] ?? null) || trim($row['reason']) === '' || mb_strlen($row['reason']) > 240) {
                 continue;
             }
-            $demand = $row['forecast_7_days'];
+            $demand = $row['forecast_qty'];
             $valid[$id] = [
-                'forecast_7_days' => $demand,
+                'forecast_qty' => $demand,
                 'recommended_order_qty' => max(0, (int) ceil($demand - $byId[$id]['current_stock'])),
                 'confidence' => $row['confidence'],
                 'reason' => trim($row['reason']),
@@ -178,16 +182,17 @@ class StockForecastService
         return $valid;
     }
 
-    private function fallback(array $product): array
+    private function fallback(array $product, int $forecastDays): array
     {
         $daily = array_column($product['daily_sales_last_30_days'], 'quantity');
         $recent = array_sum(array_slice($daily, -7));
         $previous = array_sum(array_slice($daily, -14, 7));
-        $baseline = array_sum($daily) / 30 * 7;
+        $baselineDaily = array_sum($daily) / count($daily);
         $trend = $previous > 0 ? max(0.75, min(1.35, $recent / $previous)) : 1;
-        $demand = max(0, (int) ceil((0.65 * $recent + 0.35 * $baseline) * $trend));
+        $dailyDemand = (0.65 * ($recent / 7) + 0.35 * $baselineDaily) * $trend;
+        $demand = max(0, (int) ceil($dailyDemand * $forecastDays));
         return [
-            'forecast_7_days' => $demand,
+            'forecast_qty' => $demand,
             'recommended_order_qty' => max(0, (int) ceil($demand - $product['current_stock'])),
             'confidence' => 'low',
             'reason' => 'Estimated from recent sales because AI forecasting is unavailable.',

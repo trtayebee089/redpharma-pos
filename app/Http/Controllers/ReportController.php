@@ -259,9 +259,11 @@ class ReportController extends Controller
             'refresh' => 'sometimes|boolean',
         ]);
         $start = Carbon::createFromFormat('Y-m-d', $input['start_date'])->startOfDay();
-        $end = Carbon::createFromFormat('Y-m-d', $input['end_date'])->startOfDay();
-        $end = $end->greaterThan(now()->startOfDay()) ? now()->startOfDay() : $end;
-        if ($start->greaterThan($end) || $start->diffInDays($end) > 365) {
+        $selectedEnd = Carbon::createFromFormat('Y-m-d', $input['end_date'])->startOfDay();
+        $today = now()->startOfDay();
+        $end = $selectedEnd->greaterThan($today) ? $today : $selectedEnd;
+        $forecastDays = (int) $start->diffInDays($selectedEnd) + 1;
+        if ($start->greaterThan($end) || $forecastDays > 366) {
             return response()->json(['message' => 'Invalid report date range.'], 422);
         }
         $products = Product::leftJoin('categories', 'categories.id', '=', 'products.category_id')
@@ -276,7 +278,15 @@ class ReportController extends Controller
                 ->where('supplier_id', $input['supplier_id']))
             ->get();
         try {
-            return response()->json(['forecasts' => $forecastService->forecasts($products, $start, $end, (bool) ($input['refresh'] ?? false))]);
+            $forecasts = $forecastService->forecasts(
+                $products,
+                $start,
+                $end,
+                (bool) ($input['refresh'] ?? false),
+                $forecastDays
+            );
+
+            return response()->json(['forecasts' => $forecasts]);
         } catch (\Throwable $e) {
             Log::error('Stock forecast could not be prepared', ['exception' => $e->getMessage()]);
             return response()->json(['message' => 'Forecast unavailable.'], 503);

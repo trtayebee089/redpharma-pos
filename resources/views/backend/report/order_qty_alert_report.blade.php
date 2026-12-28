@@ -51,7 +51,7 @@
                     <th >{{ __('file.category') }}</th>
                     <th class="text-center">{{ __('file.Sold') }} {{ __('file.qty') }}</th>
                     <th class="text-center">{{ __('file.In Stock') }}</th>
-                    <th class="forecast-td">AI Forecast (7 Days)</th>
+                    <th class="forecast-td">AI Forecast<span id="forecast-period"></span></th>
                     <th class="text-center quantity-td">{{ "Box Qty" }}</th>
                     <th class="text-center quantity-td">{{ "Stripe Qty" }}</th>
                     <th class="text-center quantity-td">{{ "Order Qty" }}</th>
@@ -336,6 +336,7 @@
     });
 
     var reportFilters = readReportFilters();
+    showForecastPeriod();
     var reportReady = false;
     var forecastRun = 0;
     var forecastRequest;
@@ -354,6 +355,15 @@
     }
 
     $('#product-report-table').tooltip({selector: '.forecast-info', container: 'body', trigger: 'hover focus'});
+
+    function showForecastPeriod() {
+        var start = Date.parse(reportFilters.start_date);
+        var end = Date.parse(reportFilters.end_date);
+        var days = (end - start) / 86400000 + 1;
+        $('#forecast-period').text(Number.isInteger(days) && days > 0
+            ? ' (' + days + (days === 1 ? ' day)' : ' days)')
+            : '');
+    }
 
     function setAiOrderStatus(type, message) {
         $('#ai-order-status')
@@ -454,7 +464,7 @@
         var $content = $('<div class="forecast-cell"></div>');
         var $metrics = $('<div class="forecast-metrics"></div>');
         $metrics.append($('<span class="forecast-metric"></span>')
-            .append($('<strong class="forecast-value"></strong>').text(forecast.forecast_7_days))
+            .append($('<strong class="forecast-value"></strong>').text(forecast.forecast_qty))
             .append('<span class="forecast-label">Forecast</span>'));
         $metrics.append($('<span class="forecast-metric"></span>')
             .append($('<strong class="forecast-value"></strong>').text(forecast.recommended_order_qty))
@@ -527,7 +537,8 @@
             }).done(function (response) {
                 if (run !== forecastRun) return;
                 batchIds.forEach(function (id) {
-                    forecastsByProduct.set(id, (response.forecasts && response.forecasts[id]) || null);
+                    var forecast = response.forecasts && response.forecasts[id];
+                    forecastsByProduct.set(id, forecast && Number.isInteger(forecast.forecast_qty) ? forecast : null);
                 });
             }).fail(function () {
                 if (run !== forecastRun) return;
@@ -845,6 +856,7 @@
 
     $('#product_order_quantity').on('click', function () {
         reportFilters = readReportFilters();
+        showForecastPeriod();
         reportReady = false;
         forecastRun++;
         if (forecastRequest) forecastRequest.abort();
