@@ -167,12 +167,12 @@ class OnlineOrderFlow
     {
         if ($product->type === 'combo' && !in_array('manufacturing', explode(',', (string) config('addons')), true)) {
             $movements = [];
-            $children = explode(',', (string) $product->product_list);
+            $children = array_filter(explode(',', (string) $product->product_list));
             $variants = explode(',', (string) $product->variant_list);
             $quantities = explode(',', (string) $product->qty_list);
             foreach ($children as $index => $childId) {
                 $child = Product::lockForUpdate()->findOrFail($childId);
-                $quantity = (float) $item->qty * (float) ($quantities[$index] ?? 0);
+                $quantity = (float) $item->qty * (float) ($quantities[$index] ?? 1);
                 $movements = array_merge($movements, $this->stockRows($sale, $child, $quantity, $variants[$index] ?? null, null));
             }
             return $movements;
@@ -193,10 +193,20 @@ class OnlineOrderFlow
     private function stockRows(Sale $sale, Product $product, float $quantity, $variantId, $batchId): array
     {
         $warehouse = Product_Warehouse::where('product_id', $product->id)
-            ->where('warehouse_id', $sale->warehouse_id)
-            ->where('variant_id', $variantId ?: null)
-            ->where('product_batch_id', $batchId ?: null)
-            ->orderBy('id')->lockForUpdate()->first();
+            ->where('warehouse_id', $sale->warehouse_id);
+        if ($sale->stock_reserved_at) {
+            // Use the same precedence as the storefront when it reserved this order.
+            if ($variantId) {
+                $warehouse->where('variant_id', $variantId);
+            } elseif ($batchId) {
+                $warehouse->where('product_batch_id', $batchId);
+            }
+        } else {
+            $warehouse->where('variant_id', $variantId ?: null)
+                ->where('product_batch_id', $batchId ?: null)->orderBy('id');
+        }
+
+        $warehouse = $warehouse->lockForUpdate()->first();
         $rows = [[$product, $quantity], [$warehouse, $quantity]];
         if ($variantId) {
             $rows[] = [ProductVariant::findExactProduct($product->id, $variantId)->lockForUpdate()->first(), $quantity];

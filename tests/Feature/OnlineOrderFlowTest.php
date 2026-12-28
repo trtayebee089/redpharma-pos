@@ -58,6 +58,7 @@ class OnlineOrderFlowTest extends TestCase
             $table->string('name');
             $table->string('type')->default('standard');
             $table->decimal('qty', 12, 2);
+            $table->decimal('reserved_qty', 12, 2)->default(0);
             $table->timestamps();
         });
         Schema::create('product_warehouse', function (Blueprint $table) {
@@ -67,6 +68,7 @@ class OnlineOrderFlowTest extends TestCase
             $table->integer('variant_id')->nullable();
             $table->integer('product_batch_id')->nullable();
             $table->decimal('qty', 12, 2);
+            $table->decimal('reserved_qty', 12, 2)->default(0);
             $table->timestamps();
         });
         Schema::create('product_sales', function (Blueprint $table) {
@@ -253,6 +255,28 @@ class OnlineOrderFlowTest extends TestCase
         $this->assertStock(30);
         $this->assertNull($new->fresh()->stock_deducted_at);
         $this->assertSame('pending', $new->tracking->current_status);
+    }
+
+    public function test_dispatch_releases_the_warehouse_row_selected_by_the_live_checkout(): void
+    {
+        $reserved = $this->sale('WEBR-20261228-120013', 'website', 'pending');
+        $reserved->update(['stock_reserved_at' => now()]);
+        DB::table('products')->where('id', 1)->update(['reserved_qty' => 3]);
+        DB::table('product_warehouse')->where('id', 1)->update([
+            'product_batch_id' => 7, 'reserved_qty' => 3,
+        ]);
+        DB::table('product_warehouse')->insert([
+            'id' => 2, 'warehouse_id' => 1, 'product_id' => 1, 'qty' => 80, 'reserved_qty' => 0,
+        ]);
+
+        // Checkout selects the first product/warehouse row for a line without variant or batch.
+        $this->setOrderStatus($reserved, 'in_transit')->assertOk();
+        $this->setOrderStatus($reserved, 'in_transit')->assertOk();
+        $this->assertDatabaseHas('products', ['id' => 1, 'qty' => 27, 'reserved_qty' => 0]);
+        $this->assertDatabaseHas('product_warehouse', ['id' => 1, 'qty' => 27, 'reserved_qty' => 0]);
+        $this->assertDatabaseHas('product_warehouse', ['id' => 2, 'qty' => 80, 'reserved_qty' => 0]);
+        $this->assertNotNull($reserved->fresh()->stock_released_at);
+        $this->assertDatabaseCount('payments', 0);
     }
 
     public function test_sales_list_and_online_list_keep_channels_separate_and_pos_payment_still_posts(): void
