@@ -493,7 +493,7 @@
                     <div class="section-heading">
                         <div>
                             <h5 class="mb-1">Status Update</h5>
-                            <p class="text-muted mb-0">Set the shipment status and confirm courier collections.</p>
+                            <p class="text-muted mb-0">Update the shipment status.</p>
                         </div>
                     </div>
 
@@ -527,13 +527,6 @@
                                                 <option value="deduct">Deduct stock now</option>
                                                 <option value="already_deducted">Stock was already deducted</option>
                                             </select>
-                                        </div>
-                                    @endif
-                                    @if(!$sale->courierReceipt)
-                                        <div class="form-group" id="online-cod-field" hidden>
-                                            <label for="online-cod-amount">Confirmed COD collected (optional)</label>
-                                            <input class="form-control" type="number" name="cod_amount" id="online-cod-amount" min="0.01" step="0.01" disabled>
-                                            <small class="form-text text-muted">Enter the amount confirmed by the courier. A bank payout is recorded separately.</small>
                                         </div>
                                     @endif
                                     <p class="text-danger" id="online-status-error" role="alert" hidden></p>
@@ -702,13 +695,10 @@
     $(function () {
         const form = $('#online-status-form');
         const status = $('#order_status');
-        const codField = $('#online-cod-field');
         const dispatch = $('#dispatch-stock-field');
         const errorMessage = $('#online-status-error');
 
         function showStatusFields() {
-            const delivered = status.val() === 'delivered';
-            codField.prop('hidden', !delivered).find('input').prop('disabled', !delivered);
             const inTransit = status.val() === 'in_transit';
             dispatch.prop('hidden', !inTransit).find('select').prop('disabled', !inTransit).prop('required', inTransit);
         }
