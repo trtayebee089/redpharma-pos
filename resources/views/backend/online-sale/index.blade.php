@@ -401,11 +401,6 @@
 
     $('.selectpicker').selectpicker('refresh');
 
-    $(document).on("click", "tr.sale-link td:not(:first-child, :last-child)", function() {
-        var sale = $(this).parent().data('sale');
-        console.log(sale, '671');
-        saleDetails(sale);
-    });
 
     $(document).on("click", ".view", function(){
         var sale = $(this).parent().parent().parent().parent().parent().data('sale');
@@ -806,7 +801,6 @@
             },
         },
         "createdRow": function( row, data, dataIndex ) {
-            $(row).addClass('sale-link');
             $(row).attr('data-sale', data['sale']);
         },
         "columns": columns,
