@@ -3,14 +3,11 @@
 namespace App\Providers;
 
 use App;
-use App\Models\Sale;
 use App\Models\Language;
 use Illuminate\Support\Facades\DB;
 use Spatie\Permission\Models\Role;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\URL;
-use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\View;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Cookie;
 use Illuminate\Support\Facades\Schema;
@@ -59,19 +56,5 @@ class AppServiceProvider extends ServiceProvider
                 }
             }
         }
-
-        View::composer('*', function ($view) {
-            $role = Auth::user() ? Role::find(Auth::user()->role_id) : null;
-            
-            if ($role && ($role->hasPermissionTo('online-sales-index') || $role->hasPermissionTo('delivery'))) {
-                $newOrdersCount = Sale::where('sale_type', 'website')->where('sale_status', 0)
-                    ->whereHas('tracking', function ($q) {
-                        $q->where('current_status', 'pending');
-                    })->count();
-                $view->with('newOrdersCount', $newOrdersCount);
-            } else {
-                $view->with('newOrdersCount', 0);
-            }
-        });
     }
 }

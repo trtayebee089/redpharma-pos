@@ -144,6 +144,7 @@ Route::group(['middleware' => 'auth'], function() {
 Route::group(['middleware' => ['common', 'auth', 'active']], function() {
     Route::get('sales/export-all', [SaleController::class, 'exportSalesExcel'])->name('sales.export');
     Route::get('online-sales/export-all', [OnlineOrderController::class, 'exportSalesExcel'])->name('online-sales.export');
+    Route::get('online-sales/pending-notifications', [OnlineOrderController::class, 'pendingNotifications'])->name('online-sales.pending-notifications');
     Route::prefix('report/online-orders')->name('report.online-orders.')->controller(\App\Http\Controllers\OnlineOrderReportController::class)->group(function () {
         Route::get('/', 'index')->name('index');
         Route::get('/export', 'export')->name('export');

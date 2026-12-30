@@ -398,6 +398,83 @@ class OnlineOrderFlowTest extends TestCase
         $this->assertFalse(Sale::counterSales()->whereKey($order->id)->exists());
     }
 
+    public function test_sale_reference_search_does_not_match_every_sale_on_the_reference_date(): void
+    {
+        $day = '2026-12-30';
+        $target = $this->sale('sr-20261230-021942', null, null);
+        $other = $this->sale('sr-20261230-022728', null, null);
+        $online = $this->sale('WEBR-20261230-021942', 'website', 'pending');
+        Sale::whereKey([$target->id, $other->id, $online->id])->update(['created_at' => $day . ' 02:19:42']);
+        $params = ['starting_date' => $day, 'ending_date' => $day, 'length' => 10, 'draw' => 1, 'all_permission' => []];
+
+        $this->postJson('/sales/sale-data', $params + ['search' => ['value' => '20261230-021942']])
+            ->assertOk()->assertJsonPath('recordsTotal', 2)->assertJsonPath('recordsFiltered', 1)
+            ->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $target->id);
+        $this->postJson('/sales/sale-data', $params + ['search' => ['value' => '30/12/2026']])
+            ->assertOk()->assertJsonPath('recordsFiltered', 2);
+    }
+
+    public function test_cancelling_an_order_releases_the_reservation_once_and_removes_it_from_pending(): void
+    {
+        $order = $this->sale('WEBR-20261228-121501', 'website', 'pending', true);
+        $order->forceFill(['stock_reserved_at' => now()])->save();
+        DB::table('products')->where('id', 1)->update(['reserved_qty' => 3]);
+        DB::table('product_warehouse')->where('product_id', 1)->update(['reserved_qty' => 3]);
+        $trackedWithOldSpelling = $this->sale('WEBR-20261228-121502', 'website', 'canceled');
+
+        $this->setOrderStatus($order, 'cancelled')->assertOk();
+        $this->setOrderStatus($order, 'cancelled')->assertOk();
+        $this->setOrderStatus($order, 'in_transit')->assertUnprocessable();
+        $this->assertDatabaseHas('order_trackings', ['sale_id' => $order->id, 'current_status' => 'cancelled']);
+        $this->assertDatabaseCount('order_tracking_histories', 1);
+        $this->assertDatabaseHas('order_tracking_histories', ['tracking_id' => $order->tracking->id, 'status' => 'cancelled']);
+        $this->assertNotNull($order->fresh()->stock_released_at);
+        $this->assertSame(0, (int) $order->fresh()->stock_dispatch_pending);
+        $this->assertDatabaseHas('products', ['id' => 1, 'qty' => 30, 'reserved_qty' => 0]);
+        $this->assertDatabaseHas('product_warehouse', ['warehouse_id' => 1, 'qty' => 30, 'reserved_qty' => 0]);
+        $this->assertDatabaseCount('payments', 0);
+
+        $date = today()->toDateString();
+        $params = ['starting_date' => $date, 'ending_date' => $date, 'length' => 10, 'draw' => 1];
+        $list = route('admin.online-sale.saledata');
+        $this->postJson($list, $params + ['sale_status' => 2])->assertOk()->assertJsonCount(0, 'data');
+        $this->postJson($list, $params + ['delivery_status' => 'cancelled'])->assertOk()->assertJsonCount(2, 'data')
+            ->assertJsonFragment(['key' => $trackedWithOldSpelling->id]);
+        $this->assertStringContainsString('Cancelled', $this->postJson($list, $params)->json('data.0.status'));
+
+        $dispatched = $this->sale('WEBR-20261228-121503', 'website', 'in_transit');
+        $this->setOrderStatus($dispatched, 'cancelled')->assertUnprocessable();
+        $alreadyDeducted = $this->sale('WEBR-20261228-121504', 'website', 'pending');
+        $alreadyDeducted->forceFill(['stock_deducted_at' => now()])->save();
+        $this->setOrderStatus($alreadyDeducted, 'cancelled')->assertUnprocessable();
+    }
+
+    public function test_online_notifications_count_only_pending_website_orders_the_operator_can_access(): void
+    {
+        $route = route('online-sales.pending-notifications');
+        $pending = $this->sale('WEBR-20261228-121511', 'website', 'pending');
+        $this->sale('WEBR-20261228-121512', 'website', 'cancelled');
+        $this->sale('SR-20261228-121513', null, 'pending');
+        $this->getJson($route)->assertOk()->assertExactJson(['pending_count' => 1, 'latest_pending_id' => $pending->id]);
+
+        $new = $this->sale('WEBR-20261228-121514', 'online', 'pending');
+        $this->getJson($route)->assertOk()->assertExactJson(['pending_count' => 2, 'latest_pending_id' => $new->id]);
+
+        $manager = new Role(['name' => 'Warehouse staff', 'guard_name' => 'web', 'is_active' => true]);
+        $manager->id = 3;
+        $manager->save();
+        $this->operator->role_id = $manager->id;
+        $this->getJson($route)->assertForbidden();
+
+        $manager->givePermissionTo(Permission::create(['name' => 'online-orders', 'guard_name' => 'web']));
+        config(['staff_access' => 'warehouse']);
+        $new->update(['warehouse_id' => 2]);
+        $this->getJson($route)->assertOk()->assertExactJson(['pending_count' => 1, 'latest_pending_id' => $pending->id]);
+
+        $this->setOrderStatus($pending, 'cancelled')->assertOk();
+        $this->getJson($route)->assertOk()->assertExactJson(['pending_count' => 0, 'latest_pending_id' => 0]);
+    }
+
     private function sale(string $reference, ?string $type, ?string $status, ?bool $defer = null, int $quantity = 3): Sale
     {
         $id = DB::table('sales')->insertGetId([

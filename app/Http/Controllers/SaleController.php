@@ -216,7 +216,11 @@ class SaleController extends Controller
         if (($search = trim((string) $request->input('search.value'))) !== '') {
             $contains = "%{$search}%";
             $reference = is_numeric($search) ? "%{$search}" : $contains;
-            $searchDate = strtotime(str_replace('/', '-', $search));
+            // Receipt references such as 20261230-021942 can also be parsed as dates.
+            $normalizedSearch = str_replace('/', '-', $search);
+            $searchDate = preg_match('/^(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}-\d{1,2}-\d{4})$/D', $normalizedSearch)
+                ? strtotime($normalizedSearch)
+                : false;
             $query->leftJoin('customers', 'sales.customer_id', '=', 'customers.id')
                 ->leftJoin('billers', 'sales.biller_id', '=', 'billers.id')
                 ->where(function ($matches) use ($contains, $reference, $searchDate, $field_names) {

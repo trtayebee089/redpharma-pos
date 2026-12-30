@@ -9,6 +9,8 @@ class OrderTracking extends Model
 {
     use HasFactory;
 
+    public const CANCELLED_STATUSES = ['cancelled', 'canceled'];
+
     protected $fillable = [
         'tracking_no',
         'sale_id',

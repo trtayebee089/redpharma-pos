@@ -44,6 +44,7 @@
                                 <option value="in_transit">{{__('file.In Transit')}}</option>
                                 <option value="delivered">{{__('file.Delivered')}}</option>
                                 <option value="returned">{{__('file.Returned')}}</option>
+                                <option value="cancelled">Cancelled</option>
                             </select>
                         </div>
                     </div>

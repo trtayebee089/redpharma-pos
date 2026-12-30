@@ -295,6 +295,9 @@
 @section('content')
     @php
         $currentStatus = $sale->tracking?->current_status ?? ($sale->tracking ? 'pending' : 'untracked');
+        if (in_array($currentStatus, \App\Models\OrderTracking::CANCELLED_STATUSES, true)) {
+            $currentStatus = 'cancelled';
+        }
         $statusClassMap = [
             'pending' => 'warning',
             'processing' => 'info',
@@ -504,7 +507,7 @@
                         </div>
 
                         <div class="status-update-control">
-                            @if($sale->tracking)
+                            @if($sale->tracking && $currentStatus !== 'cancelled')
                                 @php
                                     $transitions = \App\Services\OnlineOrderFlow::allowedStatuses($currentStatus);
                                 @endphp
@@ -707,6 +710,9 @@
         showStatusFields();
         form.on('submit', function (event) {
             event.preventDefault();
+            if (status.val() === 'cancelled' && !window.confirm('Cancel this online order? Any active stock reservation will be released.')) {
+                return;
+            }
             const submit = form.find('button[type="submit"]');
             errorMessage.prop('hidden', true);
             submit.prop('disabled', true);

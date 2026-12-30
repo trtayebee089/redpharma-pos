@@ -17,9 +17,9 @@ class OnlineOrderFlow
     public static function allowedStatuses(string $current): array
     {
         return array_merge([$current], match ($current) {
-            'pending' => ['assigned', 'processing', 'in_transit', 'returned'],
-            'assigned' => ['processing', 'in_transit', 'returned'],
-            'processing' => ['assigned', 'in_transit', 'returned'],
+            'pending' => ['assigned', 'processing', 'in_transit', 'returned', 'cancelled'],
+            'assigned' => ['processing', 'in_transit', 'returned', 'cancelled'],
+            'processing' => ['assigned', 'in_transit', 'returned', 'cancelled'],
             'in_transit' => ['delivered', 'returned'],
             'delivered' => ['returned'],
             default => [],
@@ -54,11 +54,18 @@ class OnlineOrderFlow
                         $sale->stock_deducted_by = $actor;
                     }
                 }
-                if ($target === 'returned') {
+                if ($target === 'cancelled' && $sale->stock_deducted_at) {
+                    throw ValidationException::withMessages(['status' => 'Stock was already deducted for this order. Use the return workflow.']);
+                }
+                if (in_array($target, ['returned', 'cancelled'], true)) {
                     if ($sale->stock_reserved_at && !$sale->stock_deducted_at && !$sale->stock_released_at) {
                         $this->commitStock($sale, false);
                     }
-                    $sale->sale_status = 4;
+                    if ($target === 'returned') {
+                        $sale->sale_status = 4;
+                    } else {
+                        $sale->stock_dispatch_pending = false;
+                    }
                 }
                 if ($target === 'delivered') {
                     $sale->sale_status = 1;

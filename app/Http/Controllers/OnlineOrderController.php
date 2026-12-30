@@ -248,6 +248,21 @@ class OnlineOrderController extends Controller
         ]);
     }
 
+    public function pendingNotifications()
+    {
+        $visibleOrders = $this->visibleWebsiteOrders()->select('sales.id')
+            ->whereColumn('sales.id', 'order_trackings.sale_id');
+        $summary = OrderTracking::where('current_status', 'pending')
+            ->whereExists($visibleOrders->toBase())
+            ->selectRaw('COUNT(DISTINCT sale_id) AS pending_count, COALESCE(MAX(sale_id), 0) AS latest_pending_id')
+            ->toBase()->first();
+
+        return response()->json([
+            'pending_count' => (int) $summary->pending_count,
+            'latest_pending_id' => (int) $summary->latest_pending_id,
+        ])->header('Cache-Control', 'private, no-store');
+    }
+
     public function assignRider(Request $request)
     {
         $data = $request->validate(['order_id' => 'required|integer', 'rider_id' => 'required|exists:riders,id']);
@@ -274,7 +289,7 @@ class OnlineOrderController extends Controller
     {
         $data = $request->validate([
             'order_id' => 'required|integer',
-            'status' => 'required|in:pending,assigned,processing,in_transit,delivered,returned',
+            'status' => 'required|in:pending,assigned,processing,in_transit,delivered,returned,cancelled',
             'stock_handling' => 'nullable|in:deduct,already_deducted',
             'cod_amount' => ['nullable', 'numeric', 'min:0.01', 'max:9999999999.99', 'regex:/^\d+(\.\d{1,2})?$/'],
         ]);
@@ -531,12 +546,15 @@ class OnlineOrderController extends Controller
             $query->where('sales.warehouse_id', $warehouse_id);
         }
         if ((int) $sale_status === 2) {
-            $query->whereIn('sales.sale_status', [0, 2]);
+            $query->whereIn('sales.sale_status', [0, 2])
+                ->whereDoesntHave('tracking', fn ($tracking) => $tracking->whereIn('current_status', OrderTracking::CANCELLED_STATUSES));
         } elseif ($sale_status) {
             $query->where('sales.sale_status', $sale_status);
         }
         if ($deliveryStatus) {
-            $query->whereHas('tracking', fn ($tracking) => $tracking->where('current_status', $deliveryStatus));
+            $statuses = in_array($deliveryStatus, OrderTracking::CANCELLED_STATUSES, true)
+                ? OrderTracking::CANCELLED_STATUSES : [$deliveryStatus];
+            $query->whereHas('tracking', fn ($tracking) => $tracking->whereIn('current_status', $statuses));
         }
         if (in_array((int) $payment_status, [1, 2, 3, 4], true)) {
             $collected = Sale::onlineCollectedSql();
@@ -559,7 +577,12 @@ class OnlineOrderController extends Controller
 
         $returnedQty = Product_Sale::where('sale_id', $sale->id)->sum('return_qty');
         $isPartiallyReturned = $returnedQty > 0 && (int) $sale->sale_status !== 4;
-        $trackingStatus = (int) $sale->sale_status === 4 ? 'returned' : ($sale->tracking->current_status ?? null);
+        $trackingStatus = $sale->tracking->current_status ?? null;
+        if (in_array($trackingStatus, OrderTracking::CANCELLED_STATUSES, true)) {
+            $trackingStatus = 'cancelled';
+        } elseif ((int) $sale->sale_status === 4) {
+            $trackingStatus = 'returned';
+        }
         $paid_amount = $sale->onlineCollectedAmount();
 
         $nestedData['key']            = $sale->id;
@@ -581,6 +604,7 @@ class OnlineOrderController extends Controller
                 'processing' => 'info',
                 'in_transit' => 'primary',
                 'delivered' => 'success',
+                'cancelled' => 'danger',
                 'returned' => 'danger',
                 default => 'secondary'
             };
@@ -657,7 +681,7 @@ class OnlineOrderController extends Controller
         if (in_array('sale-payment-index', $permissions, true)) {
             $paymentOptions .= '<li><button type="button" class="btn btn-link get-payment" data-id="' . $sale->id . '">View direct payments</button></li>';
         }
-        if (in_array('sale-payment-add', $permissions, true) && $sale->onlinePaymentLabel() !== 'Paid') {
+        if (in_array('sale-payment-add', $permissions, true) && $trackingStatus !== 'cancelled' && $sale->onlinePaymentLabel() !== 'Paid') {
             $paymentOptions .= '<li><button type="button" class="btn btn-link add-payment" data-id="' . $sale->id
                 . '" data-toggle="modal" data-target="#add-payment">Add direct payment</button></li>';
         }
@@ -2248,6 +2272,9 @@ class OnlineOrderController extends Controller
             $data = $request->all();
             $request->validate(['sale_id' => 'required|integer', 'amount' => 'required|numeric|gt:0']);
             $lims_sale_data = $this->websiteOrderForPayment($data['sale_id'], 'sale-payment-add');
+            if (in_array($lims_sale_data->tracking?->current_status, OrderTracking::CANCELLED_STATUSES, true)) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['sale_id' => 'This online order was cancelled.']);
+            }
             $amount = round((float) $data['amount'], 2);
             $collected = $lims_sale_data->onlineCollectedAmount();
             $balance = round($lims_sale_data->grand_total - $collected - $amount, 2);
@@ -2802,7 +2829,8 @@ class OnlineOrderController extends Controller
         $sale_id = $request['saleIdArray'];
         foreach ($sale_id as $id) {
             $lims_sale_data = $this->visibleWebsiteOrders()->findOrFail($id);
-            if (!$lims_sale_data || $lims_sale_data->sale_status == 1) {
+            if (!$lims_sale_data || $lims_sale_data->sale_status == 1
+                || in_array($lims_sale_data->tracking?->current_status, OrderTracking::CANCELLED_STATUSES, true)) {
                 continue;
             }
 
@@ -2987,6 +3015,9 @@ class OnlineOrderController extends Controller
         }
         if ($lims_sale_data->sale_status == 1) {
             return redirect()->back()->with('not_permitted', 'Completed/Delivered sale cannot be deleted');
+        }
+        if (in_array($lims_sale_data->tracking?->current_status, OrderTracking::CANCELLED_STATUSES, true)) {
+            return redirect()->back()->with('not_permitted', 'Cancelled orders are kept in the order history.');
         }
 
         // 1. Delete Returns

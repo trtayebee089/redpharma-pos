@@ -112,8 +112,14 @@
             ?>
             @if($sale_index_permission_active || $online_orders_permission_active)
                 <li id="online-order-list-menu" class="{{ request()->routeIs('online-sales.*') ? 'active' : '' }}">
-                    <a href="{{ route('online-sales.index') }}"><i class="dripicons-cart"></i><span>Online Orders</span></a>
+                    <a href="{{ route('online-sales.index') }}">
+                        <i class="dripicons-cart"></i><span>Online Orders</span>
+                        <span id="online-orders-count" class="badge badge-danger ml-1" hidden></span>
+                    </a>
                 </li>
+                @push('scripts')
+                    @include('backend.layout.online-order-notifications')
+                @endpush
             @endif
             @if($delivery_permission_active)
                 <li id="delivery-list-menu" class="{{ request()->routeIs('delivery.*') ? 'active' : '' }}">
